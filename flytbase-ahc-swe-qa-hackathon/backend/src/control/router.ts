@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { FAULT_KINDS } from '@cockpit/protocol';
-import type { AddDroneRequest, Command, FaultKind, FaultRequest, SimControl, VideoControl } from '@cockpit/protocol';
+import type { AddDroneRequest, Command, CustomTelemetryRequest, FaultKind, FaultRequest, SimControl, VideoControl } from '@cockpit/protocol';
 import type { FaultController } from './faults.js';
 import type { SimClient } from './sim-client.js';
 import type { VideoController } from './video.js';
@@ -86,6 +86,33 @@ export function controlRouter(sim: SimClient, video: VideoController, faults: Fa
     const kind = req.params.kind as FaultKind;
     if (!FAULT_KINDS.includes(kind)) return res.status(400).json({ error: 'unknown fault kind' });
     res.json({ faults: await faults.clear(kind, typeof req.query.deviceId === 'string' ? req.query.deviceId : undefined) });
+  });
+
+  r.post('/custom-telemetry', (req, res) => {
+    const body = req.body as Partial<CustomTelemetryRequest>;
+    if (
+      typeof body?.deviceId !== 'string' ||
+      typeof body?.attribute !== 'string' ||
+      !body.attribute.trim() ||
+      !body.fields ||
+      typeof body.fields !== 'object' ||
+      Array.isArray(body.fields)
+    ) {
+      return res.status(400).json({ error: 'deviceId, attribute, and plain object fields are required' });
+    }
+    return proxy(res, () =>
+      sim.setCustomTelemetry({
+        deviceId: body.deviceId!,
+        attribute: body.attribute!.trim(),
+        fields: body.fields as Record<string, unknown>,
+      }),
+    );
+  });
+
+  r.delete('/custom-telemetry', (req, res) => {
+    const deviceId = typeof req.query.deviceId === 'string' && req.query.deviceId ? req.query.deviceId : undefined;
+    const attribute = typeof req.query.attribute === 'string' && req.query.attribute ? req.query.attribute : undefined;
+    return proxy(res, () => sim.clearCustomTelemetry(deviceId, attribute));
   });
 
   return r;

@@ -1,4 +1,4 @@
-import type { AddDroneRequest, Command, CommandAck, DeviceInfo, SimControl, SimSnapshot } from '@cockpit/protocol';
+import type { AddDroneRequest, Command, CommandAck, CustomTelemetryRequest, DeviceInfo, SimControl, SimSnapshot } from '@cockpit/protocol';
 
 export class SimClient {
   constructor(private baseUrl: string) {}
@@ -36,6 +36,18 @@ export class SimClient {
 
   removeDrone(id: string): Promise<{ ok: boolean }> {
     return this.call('DELETE', `/drones/${encodeURIComponent(id)}`);
+  }
+
+  setCustomTelemetry(body: CustomTelemetryRequest): Promise<{ ok: boolean; error?: string }> {
+    return this.call('POST', '/custom-telemetry', body);
+  }
+
+  clearCustomTelemetry(deviceId?: string, attribute?: string): Promise<{ ok: boolean }> {
+    const params = new URLSearchParams();
+    if (deviceId) params.set('deviceId', deviceId);
+    if (attribute) params.set('attribute', attribute);
+    const qs = params.toString();
+    return this.call('DELETE', `/custom-telemetry${qs ? `?${qs}` : ''}`);
   }
 
   async reachable(): Promise<boolean> {

@@ -60,6 +60,21 @@ export class Drone {
   private simTime = 0;
   private lowBatteryWarned = false;
   private pendingAlerts: AlertPayload[] = [];
+  private customAttributes = new Map<string, Record<string, unknown>>();
+
+  setCustomTelemetry(attribute: string, fields: Record<string, unknown>): void {
+    const prev = this.customAttributes.get(attribute) ?? {};
+    this.customAttributes.set(attribute, { ...prev, ...fields });
+  }
+
+  clearCustomTelemetry(attribute?: string): void {
+    if (attribute) this.customAttributes.delete(attribute);
+    else this.customAttributes.clear();
+  }
+
+  getCustomTelemetry(): ReadonlyMap<string, Record<string, unknown>> {
+    return this.customAttributes;
+  }
 
   constructor(opts: DroneOptions) {
     this.id = opts.id;
@@ -167,14 +182,17 @@ export class Drone {
     this.yaw = this.heading;
     this.lowBatteryWarned = false;
     this.pendingAlerts = [];
+    this.customAttributes.clear();
   }
 
   heartbeat(now = Date.now()): HeartbeatPayload {
-    return { connected: true, system_time: now, device_heartbeat_timestamp: now };
+    const base: HeartbeatPayload = { connected: true, system_time: now, device_heartbeat_timestamp: now };
+    const extra = this.customAttributes.get('heartbeat');
+    return extra ? ({ ...base, ...extra } as HeartbeatPayload) : base;
   }
 
   globalPosition(now = Date.now()): GlobalPositionPayload {
-    return {
+    const base: GlobalPositionPayload = {
       position: {
         latitude: this.latitude,
         longitude: this.longitude,
@@ -190,23 +208,31 @@ export class Drone {
       },
       timestamp: now,
     };
+    const extra = this.customAttributes.get('global_position');
+    return extra ? ({ ...base, ...extra } as GlobalPositionPayload) : base;
   }
 
   attitude(): AttitudePayload {
-    return { roll: this.roll, pitch: this.pitch, yaw: this.yaw };
+    const base: AttitudePayload = { roll: this.roll, pitch: this.pitch, yaw: this.yaw };
+    const extra = this.customAttributes.get('attitude');
+    return extra ? ({ ...base, ...extra } as AttitudePayload) : base;
   }
 
   batteryPayload(): BatteryPayload {
-    return {
+    const base: BatteryPayload = {
       percent: Math.round(this.battery * 10) / 10,
       voltage: Math.round((22.2 + (this.battery / 100) * 3) * 100) / 100,
       temperature: 30,
       remaining_flight_time: Math.round(this.battery / BATTERY_DRAIN_PER_SEC),
     };
+    const extra = this.customAttributes.get('battery');
+    return extra ? ({ ...base, ...extra } as BatteryPayload) : base;
   }
 
   flightStatus(): FlightStatusPayload {
-    return { flight_status: this.status, mode: 'auto', in_air: this.inAir, armed: this.inAir };
+    const base: FlightStatusPayload = { flight_status: this.status, mode: 'auto', in_air: this.inAir, armed: this.inAir };
+    const extra = this.customAttributes.get('flight_status');
+    return extra ? ({ ...base, ...extra } as FlightStatusPayload) : base;
   }
 
   drainAlerts(): AlertPayload[] {

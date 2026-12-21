@@ -1,5 +1,5 @@
 import { DEVICES_TOPIC, topic } from '@cockpit/protocol';
-import type { AddDroneRequest, Command, CommandAck, DeviceInfo, PublishMessage, SimSnapshot } from '@cockpit/protocol';
+import type { AddDroneRequest, Command, CommandAck, CustomTelemetryRequest, DeviceInfo, PublishMessage, SimSnapshot } from '@cockpit/protocol';
 import { Dock, type Wind } from './dock.js';
 import { Drone } from './drone.js';
 import { destination } from './geo.js';
@@ -111,6 +111,23 @@ export class World {
     return drone.command(cmd);
   }
 
+  setCustomTelemetry(req: CustomTelemetryRequest): { ok: boolean; error?: string } {
+    const drone = this.drones.get(req.deviceId);
+    if (!drone) return { ok: false, error: 'unknown device' };
+    drone.setCustomTelemetry(req.attribute, req.fields);
+    return { ok: true };
+  }
+
+  clearCustomTelemetry(deviceId?: string, attribute?: string): { ok: boolean } {
+    if (deviceId) {
+      const drone = this.drones.get(deviceId);
+      if (drone) drone.clearCustomTelemetry(attribute);
+    } else {
+      for (const drone of this.drones.values()) drone.clearCustomTelemetry(attribute);
+    }
+    return { ok: true };
+  }
+
   devices(): DeviceInfo[] {
     const out: DeviceInfo[] = [];
     for (const d of this.docks.values()) out.push({ id: d.id, type: 'dock', name: d.name, droneId: d.droneId });
@@ -135,6 +152,7 @@ export class World {
     const slow = this.tick % 2 === 0;
     const out: PublishMessage[] = [];
     const t = (deviceId: string, attr: Parameters<typeof topic>[2]) => topic(this.opts.orgId, deviceId, attr);
+    const standardDroneAttrs = new Set(['global_position', 'attitude', 'heartbeat', 'battery', 'flight_status']);
 
     for (const drone of this.drones.values()) {
       drone.tick(dt);
@@ -144,6 +162,11 @@ export class World {
         out.push({ topic: t(drone.id, 'heartbeat'), payload: drone.heartbeat(now) });
         out.push({ topic: t(drone.id, 'battery'), payload: drone.batteryPayload() });
         out.push({ topic: t(drone.id, 'flight_status'), payload: drone.flightStatus() });
+        for (const [attr, fields] of drone.getCustomTelemetry()) {
+          if (!standardDroneAttrs.has(attr)) {
+            out.push({ topic: `${this.opts.orgId}/${drone.id}/telemetry/${attr}`, payload: { ...fields, timestamp: now } });
+          }
+        }
       }
       for (const alert of drone.drainAlerts()) out.push({ topic: t(drone.id, 'alerts'), payload: alert });
     }

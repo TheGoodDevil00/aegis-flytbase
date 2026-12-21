@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import type { AddDroneRequest, Command, SimControl } from '@cockpit/protocol';
+import type { AddDroneRequest, Command, CustomTelemetryRequest, SimControl } from '@cockpit/protocol';
 import type { World } from './world.js';
 
 function send(res: ServerResponse, status: number, body: unknown): void {
@@ -54,6 +54,30 @@ export function createControlServer(world: World): Server {
         case 'POST /drones': {
           const body = (await readJson(req)) as AddDroneRequest;
           return send(res, 200, world.addDrone(body));
+        }
+        case 'POST /custom-telemetry': {
+          const body = (await readJson(req)) as Partial<CustomTelemetryRequest>;
+          if (
+            typeof body.deviceId !== 'string' ||
+            typeof body.attribute !== 'string' ||
+            !body.attribute.trim() ||
+            !body.fields ||
+            typeof body.fields !== 'object' ||
+            Array.isArray(body.fields)
+          ) {
+            return send(res, 400, { error: 'deviceId, attribute, and plain object fields are required' });
+          }
+          const result = world.setCustomTelemetry({
+            deviceId: body.deviceId,
+            attribute: body.attribute.trim(),
+            fields: body.fields as Record<string, unknown>,
+          });
+          return send(res, result.ok ? 200 : 404, result);
+        }
+        case 'DELETE /custom-telemetry': {
+          const deviceId = url.searchParams.get('deviceId') ?? undefined;
+          const attribute = url.searchParams.get('attribute') ?? undefined;
+          return send(res, 200, world.clearCustomTelemetry(deviceId || undefined, attribute || undefined));
         }
         default: {
           const m = /^DELETE \/drones\/([^/]+)$/.exec(route);

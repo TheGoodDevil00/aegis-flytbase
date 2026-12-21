@@ -34,13 +34,13 @@ export function topic(orgId: string, deviceId: string, attribute: TelemetryAttri
 export interface ParsedTopic {
   orgId: string;
   deviceId: string;
-  attribute: TelemetryAttribute;
+  attribute: TelemetryAttribute | (string & {});
 }
 
 export function parseTopic(t: string): ParsedTopic | null {
   const parts = t.split('/');
-  if (parts.length !== 4 || parts[2] !== 'telemetry') return null;
-  return { orgId: parts[0], deviceId: parts[1], attribute: parts[3] as TelemetryAttribute };
+  if (parts.length !== 4 || parts[2] !== 'telemetry' || !parts[3]) return null;
+  return { orgId: parts[0], deviceId: parts[1], attribute: parts[3] as TelemetryAttribute | (string & {}) };
 }
 
 export interface HeartbeatPayload {
@@ -170,6 +170,9 @@ export interface PublishMessage {
 export const CLIENT_EVENTS = {
   SUBSCRIBE: 'Subscribe',
   UNSUBSCRIBE: 'Unsubscribe',
+  SUBSCRIBE_DEVICE: 'SubscribeDevice',
+  UNSUBSCRIBE_DEVICE: 'UnsubscribeDevice',
+  DEVICE_TELEMETRY: 'DeviceTelemetry',
   COMMAND: 'command',
 } as const;
 
@@ -216,4 +219,447 @@ export interface ActiveFault {
   /** Epoch ms when it clears itself, or null when it stays until cleared. */
   until: number | null;
   value?: number;
+}
+
+export interface WildcardTelemetryEnvelope {
+  topic: string;
+  orgId: string;
+  deviceId: string;
+  /** Can be a standard TelemetryAttribute OR any arbitrary dynamic attribute string. */
+  attribute: string;
+  payload: unknown;
+  serverTimestamp: number;
+}
+
+export interface CustomTelemetryRequest {
+  deviceId: string;
+  /** Either an existing attribute (e.g. 'battery') to merge extra fields into, or a brand-new attribute name (e.g. 'gas_sensor'). */
+  attribute: string;
+  fields: Record<string, unknown>;
+}
+
+export type FreshnessState = 'live' | 'delayed' | 'stale' | 'disconnected' | 'unavailable';
+
+export const FRESHNESS_THRESHOLDS = {
+  /** Transport lag (receivedAt - sourceTimestamp) above which updating data is marked Delayed. */
+  TELEMETRY_DELAY_LAG_MS: 1200,
+  /** Inter-arrival gap above which 1-2 Hz drone telemetry is marked Delayed (e.g. packet loss). */
+  TELEMETRY_DELAY_GAP_MS: 2400,
+  /** Age without update above which drone telemetry is marked Stale. */
+  TELEMETRY_STALE_MS: 5000,
+  /** Age without update above which drone source is considered Disconnected. */
+  TELEMETRY_DISCONNECTED_MS: 12000,
+  /** Video frame stall duration above which video immediately leaves Live -> Stale. */
+  VIDEO_FREEZE_STALE_MS: 1800,
+  /** Minimum healthy video FPS before marking stream Delayed (catches 3 fps stutter fault). */
+  VIDEO_MIN_HEALTHY_FPS: 8,
+  /** Minimum healthy video width before marking stream Delayed (catches 320x180 degrade fault). */
+  VIDEO_MIN_HEALTHY_WIDTH: 480,
+  /** Participant location update thresholds. */
+  PARTICIPANT_DELAY_MS: 15000,
+  PARTICIPANT_STALE_MS: 35000,
+} as const;
+
+export interface FreshnessInput {
+  now: number;
+  viewerConnected: boolean;
+  available: boolean;
+  sourceConnected?: boolean;
+  lastReceivedAt: number | null;
+  /** Transport lag in ms measured at receipt time (receivedAt - sourceTimestamp), clamped >= 0. */
+  lastLagMs?: number;
+  kind: 'telemetry' | 'video' | 'participant';
+  /** Video-specific metrics measured from actual painted frames. */
+  videoMetrics?: {
+    whepState: 'off' | 'connecting' | 'playing' | 'reconnecting';
+    lastFramePaintedAt: number | null;
+    fps: number;
+    width: number;
+  };
+}
+
+export function evaluateFreshness(input: FreshnessInput): FreshnessState {
+  if (!input.available) return 'unavailable';
+  if (!input.viewerConnected) return 'disconnected';
+  if (input.sourceConnected === false) return 'disconnected';
+
+  if (input.kind === 'video') {
+    const vm = input.videoMetrics;
+    if (!vm || vm.whepState === 'off') return 'unavailable';
+    if (vm.whepState === 'reconnecting') return 'disconnected';
+    if (vm.whepState === 'connecting' && vm.lastFramePaintedAt === null) return 'delayed';
+    if (vm.lastFramePaintedAt === null) return 'stale';
+    const frameAge = Math.max(0, input.now - vm.lastFramePaintedAt);
+    if (frameAge >= FRESHNESS_THRESHOLDS.TELEMETRY_DISCONNECTED_MS) return 'disconnected';
+    if (frameAge >= FRESHNESS_THRESHOLDS.VIDEO_FREEZE_STALE_MS) return 'stale';
+    if (
+      (vm.fps > 0 && vm.fps < FRESHNESS_THRESHOLDS.VIDEO_MIN_HEALTHY_FPS) ||
+      (vm.width > 0 && vm.width < FRESHNESS_THRESHOLDS.VIDEO_MIN_HEALTHY_WIDTH)
+    ) {
+      return 'delayed';
+    }
+    return 'live';
+  }
+
+  if (input.lastReceivedAt === null) return 'unavailable';
+  const age = Math.max(0, input.now - input.lastReceivedAt);
+
+  if (input.kind === 'participant') {
+    if (age >= FRESHNESS_THRESHOLDS.PARTICIPANT_STALE_MS) return 'stale';
+    if (age >= FRESHNESS_THRESHOLDS.PARTICIPANT_DELAY_MS) return 'delayed';
+    return 'live';
+  }
+
+  // kind === 'telemetry'
+  if (age >= FRESHNESS_THRESHOLDS.TELEMETRY_DISCONNECTED_MS) return 'disconnected';
+  if (age >= FRESHNESS_THRESHOLDS.TELEMETRY_STALE_MS) return 'stale';
+  if (
+    age >= FRESHNESS_THRESHOLDS.TELEMETRY_DELAY_GAP_MS ||
+    (input.lastLagMs !== undefined && input.lastLagMs >= FRESHNESS_THRESHOLDS.TELEMETRY_DELAY_LAG_MS)
+  ) {
+    return 'delayed';
+  }
+  return 'live';
+}
+
+export type IncidentStatus = 'active' | 'closed';
+
+export type AgencyRole =
+  | 'drone_ops'
+  | 'fire'
+  | 'police'
+  | 'paramedics'
+  | 'hazmat'
+  | 'security'
+  | 'command';
+
+export const AGENCY_LABELS: Record<AgencyRole, string> = {
+  drone_ops: 'Drone Ops',
+  fire: 'Fire Dept',
+  police: 'Police',
+  paramedics: 'Paramedics',
+  hazmat: 'Hazmat / Utility',
+  security: 'Site Security',
+  command: 'Command / Mgmt',
+};
+
+export type DeviceMode = 'field' | 'command';
+
+export interface GeoPoint {
+  latitude: number;
+  longitude: number;
+  altitude?: number;
+}
+
+export interface Participant {
+  id: string;
+  incidentId: string;
+  name: string;
+  role: AgencyRole;
+  deviceMode: DeviceMode;
+  isOwner: boolean;
+  connected: boolean;
+  joinedAt: number;
+  leftAt: number | null;
+  lastSeenAt: number;
+  location: GeoPoint | null;
+  locationUpdatedAt: number | null;
+  lastMovedAt: number | null;
+  stationaryAlert: boolean;
+}
+
+export type AnnotationKind =
+  | 'pin'
+  | 'no_go_line'
+  | 'hazard_zone'
+  | 'search_sector'
+  | 'staging_point';
+
+export type PinCategory = 'hazard' | 'structure' | 'person' | 'staging' | 'access' | 'general';
+
+export type AnnotationStatus = 'active' | 'superseded' | 'resolved';
+
+export type AnnotationGeometry =
+  | { type: 'Point'; coordinates: GeoPoint }
+  | { type: 'LineString'; coordinates: GeoPoint[] }
+  | { type: 'Polygon'; coordinates: GeoPoint[] };
+
+export interface SpatialAnnotation {
+  id: string;
+  incidentId: string;
+  kind: AnnotationKind;
+  category?: PinCategory;
+  label: string;
+  notes?: string;
+  assignedTeam?: AgencyRole;
+  geometry: AnnotationGeometry;
+  version: number;
+  supersedesId?: string;
+  status: AnnotationStatus;
+  createdBy: { id: string; name: string; role: AgencyRole };
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ContextRef {
+  annotationId?: string;
+  deviceId?: string;
+  coordinates?: GeoPoint;
+  observationId?: string;
+  droneRequestId?: string;
+  label?: string;
+}
+
+export type MessageScope = 'everyone' | 'team' | 'direct';
+export type MessagePriority = 'normal' | 'urgent_order';
+
+export interface IncidentMessage {
+  id: string;
+  clientMsgId: string;
+  incidentId: string;
+  seq: number;
+  scope: MessageScope;
+  targetRole?: AgencyRole;
+  targetParticipantId?: string;
+  priority: MessagePriority;
+  text: string;
+  sender: { id: string; name: string; role: AgencyRole };
+  createdAt: number;
+  contextRef?: ContextRef;
+  deliveredTo: string[];
+  ackedBy: string[];
+}
+
+export interface FieldObservation {
+  id: string;
+  clientObsId: string;
+  incidentId: string;
+  caption: string;
+  category: PinCategory;
+  coordinates: GeoPoint;
+  /** Base64 data URL (image/jpeg, image/png, or image/webp, capped <= 350 KB) captured from camera, upload, or drone frame. */
+  mediaDataUrl?: string;
+  sourceDeviceId?: string;
+  createdBy: { id: string; name: string; role: AgencyRole };
+  createdAt: number;
+  annotationId?: string;
+}
+
+export type DroneRequestStatus = 'pending' | 'assigned' | 'on_target' | 'resolved';
+
+export interface DroneViewRequest {
+  id: string;
+  incidentId: string;
+  requester: { id: string; name: string; role: AgencyRole };
+  mode: 'inspect_point' | 'watch_me';
+  coordinates: GeoPoint;
+  note: string;
+  recommendedDroneId: string | null;
+  assignedDroneId: string | null;
+  status: DroneRequestStatus;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type AuditEventType =
+  | 'incident.started'
+  | 'incident.location_updated'
+  | 'incident.ownership_transferred'
+  | 'incident.closed'
+  | 'participant.joined'
+  | 'participant.left'
+  | 'participant.connected'
+  | 'participant.disconnected'
+  | 'participant.location_updated'
+  | 'participant.stationary_alert'
+  | 'annotation.created'
+  | 'annotation.superseded'
+  | 'annotation.resolved'
+  | 'observation.shared'
+  | 'message.sent'
+  | 'message.acknowledged'
+  | 'drone_request.created'
+  | 'drone_request.updated'
+  | 'drone.state_changed'
+  | 'drone.alert';
+
+export interface AuditEvent {
+  id: string;
+  incidentId: string;
+  seq: number;
+  timestamp: number;
+  type: AuditEventType;
+  actor: { id: string; name: string; role: AgencyRole | 'system' };
+  summary: string;
+  contextRef?: ContextRef;
+  payload: Record<string, unknown>;
+}
+
+export interface TrajectoryKeyframe {
+  timestamp: number;
+  drones: Record<string, { lat: number; lon: number; height: number; yaw: number; battery: number; status: FlightStatus }>;
+  participants: Record<string, { lat: number; lon: number; connected: boolean }>;
+}
+
+export interface IncidentRecord {
+  id: string;
+  title: string;
+  summary: string;
+  severity: 'moderate' | 'major' | 'critical';
+  status: IncidentStatus;
+  location: GeoPoint;
+  assignedDroneIds: string[];
+  startedAt: number;
+  endedAt: number | null;
+  ownerParticipantId: string;
+  latestSeq: number;
+}
+
+export interface SitRepDigest {
+  incident: IncidentRecord;
+  generatedAt: number;
+  elapsedSeconds: number;
+  activeParticipantsByRole: Partial<Record<AgencyRole, number>>;
+  disconnectedCount: number;
+  activeUrgentOrders: IncidentMessage[];
+  activeHazardsAndZones: SpatialAnnotation[];
+  airborneDrones: Array<{ id: string; name: string; status: FlightStatus; battery: number; height: number }>;
+  keyMilestones: AuditEvent[];
+}
+
+export interface IncidentStateBundle {
+  incident: IncidentRecord;
+  selfParticipantId: string | null;
+  roleMode: 'live_participant' | 'readonly_reviewer';
+  participants: Participant[];
+  annotations: SpatialAnnotation[];
+  messages: IncidentMessage[];
+  observations: FieldObservation[];
+  droneRequests: DroneViewRequest[];
+  recentEvents: AuditEvent[];
+  devices: DeviceInfo[];
+}
+
+export interface IncidentReviewBundle {
+  incident: IncidentRecord;
+  participants: Participant[];
+  annotations: SpatialAnnotation[];
+  messages: IncidentMessage[];
+  observations: FieldObservation[];
+  droneRequests: DroneViewRequest[];
+  timeline: AuditEvent[];
+  keyframes: TrajectoryKeyframe[];
+}
+
+export const INCIDENT_SOCKET_EVENTS = {
+  JOIN_ROOM: 'incident:join',
+  LEAVE_ROOM: 'incident:leave',
+  SYNC_SINCE: 'incident:sync_since',
+  STATE_PATCH: 'incident:patch',
+  AUDIT_EVENT: 'incident:event',
+  CLOSED: 'incident:closed',
+} as const;
+
+export type BugId =
+  | 'BUG-L1-DOUBLE-JOIN'
+  | 'BUG-L1-OPTIMISTIC-CLOSE-LIE'
+  | 'BUG-L2-MAP-COORD-SWAP'
+  | 'BUG-L2-VIDEO-SWITCH-STUCK'
+  | 'BUG-L2-FROZEN-LOOKS-LIVE'
+  | 'BUG-L2-TELEM-STALE-CLOSURE'
+  | 'BUG-L3-MARKER-FANOUT-DUP'
+  | 'BUG-L3-RECONNECT-LOST-AUDIT';
+
+export const ALL_BUG_IDS: BugId[] = [
+  'BUG-L1-DOUBLE-JOIN',
+  'BUG-L1-OPTIMISTIC-CLOSE-LIE',
+  'BUG-L2-MAP-COORD-SWAP',
+  'BUG-L2-VIDEO-SWITCH-STUCK',
+  'BUG-L2-FROZEN-LOOKS-LIVE',
+  'BUG-L2-TELEM-STALE-CLOSURE',
+  'BUG-L3-MARKER-FANOUT-DUP',
+  'BUG-L3-RECONNECT-LOST-AUDIT',
+];
+
+export interface BugMetadata {
+  id: BugId;
+  level: 1 | 2 | 3;
+  category: string;
+  title: string;
+  description: string;
+}
+
+export const BUG_CATALOG: BugMetadata[] = [
+  {
+    id: 'BUG-L1-DOUBLE-JOIN',
+    level: 1,
+    category: 'Functional UI / End-to-end workflow',
+    title: 'Missing join button flight-lock & idempotency guard',
+    description: 'Rapid double-click on Join submits twice and creates duplicate responder entries in the roster.',
+  },
+  {
+    id: 'BUG-L1-OPTIMISTIC-CLOSE-LIE',
+    level: 1,
+    category: 'Functional UI',
+    title: 'False optimistic acknowledgement on urgent orders',
+    description: 'Tapping Acknowledge marks the urgent order acknowledged locally without persisting to the incident server.',
+  },
+  {
+    id: 'BUG-L2-MAP-COORD-SWAP',
+    level: 2,
+    category: 'Map and geospatial',
+    title: 'Swapped latitude/longitude on field spatial markers',
+    description: 'Map annotations swap latitude/longitude offset on render, drawing field hazards in the wrong location.',
+  },
+  {
+    id: 'BUG-L2-VIDEO-SWITCH-STUCK',
+    level: 2,
+    category: 'Video and media',
+    title: 'Stale WebRTC stream retained when switching selected drone',
+    description: 'Switching from Drone 1 to Drone 2 updates the video header label but keeps playing the previous drone WHEP stream.',
+  },
+  {
+    id: 'BUG-L2-FROZEN-LOOKS-LIVE',
+    level: 2,
+    category: 'Video and media / Freshness',
+    title: 'Frozen video and dropped telemetry continue displaying Live state',
+    description: 'Freshness indicators check enabled flags instead of actual frame progression and telemetry receipt age.',
+  },
+  {
+    id: 'BUG-L2-TELEM-STALE-CLOSURE',
+    level: 2,
+    category: 'Telemetry',
+    title: 'Cross-drone telemetry bleed & out-of-order overwrite',
+    description: 'Switching drones retains previous drone telemetry values and allows delayed older packets to overwrite newer ones.',
+  },
+  {
+    id: 'BUG-L3-MARKER-FANOUT-DUP',
+    level: 3,
+    category: 'Real-time and multi-user',
+    title: 'Duplicate spatial marker broadcast & broken boundary superseding',
+    description: 'Placing or updating a hazard boundary broadcasts duplicate entities and leaves superseded boundaries active.',
+  },
+  {
+    id: 'BUG-L3-RECONNECT-LOST-AUDIT',
+    level: 3,
+    category: 'Network and recovery / Audit and history',
+    title: 'Dropped offline outbox queue & misattributed out-of-order audit log',
+    description: 'Messages queued while offline are discarded on reconnect, and closed audit events lose chronological order and actor attribution.',
+  },
+];
+
+export const RUNTIME_FLAGS_HEADER = 'x-aegis-runtime-flags';
+export const RUNTIME_FLAGS_EVENT = 'runtime:flags';
+
+export function haversineDistanceM(a: GeoPoint, b: GeoPoint): number {
+  const R = 6371000;
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(b.latitude - a.latitude);
+  const dLon = toRad(b.longitude - a.longitude);
+  const lat1 = toRad(a.latitude);
+  const lat2 = toRad(b.latitude);
+  const sinDLat = Math.sin(dLat / 2);
+  const sinDLon = Math.sin(dLon / 2);
+  const h = sinDLat * sinDLat + Math.cos(lat1) * Math.cos(lat2) * sinDLon * sinDLon;
+  return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
 }
