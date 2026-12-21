@@ -1,0 +1,21 @@
+{
+  "name": "@aegis/qa-harness",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "verify": "tsx src/runner.ts",
+    "matrix": "tsx src/matrix.ts",
+    "bug": "tsx src/bug-cli.ts",
+    "explore": "tsx src/llm-explorer.ts"
+  },
+  "dependencies": {
+    "playwright": "^1.51.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.16.0"
+  }
+}

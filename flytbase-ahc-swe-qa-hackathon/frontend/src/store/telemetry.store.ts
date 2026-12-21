@@ -3,6 +3,7 @@ import type {
   AlertPayload,
   AttitudePayload,
   BatteryPayload,
+  BugId,
   DeviceInfo,
   DockPayload,
   FlightStatusPayload,
@@ -10,6 +11,7 @@ import type {
   HeartbeatPayload,
   TelemetryAttribute,
   VideoPayload,
+  WildcardTelemetryEnvelope,
 } from '@cockpit/protocol';
 
 export interface DeviceData {
@@ -22,6 +24,12 @@ export interface DeviceData {
   dock?: DockPayload;
 }
 
+export interface AttributeMeta {
+  receivedAt: number;
+  sourceTimestamp: number | null;
+  lagMs: number;
+}
+
 export interface RigAlert extends AlertPayload {
   id: string;
   deviceId: string;
@@ -31,13 +39,36 @@ export type TrackPoint = [lon: number, lat: number, asl: number];
 
 const MAX_ALERTS = 20;
 const MAX_TRACK = 2000;
+const KNOWN_ATTRS = new Set<string>([
+  'heartbeat',
+  'global_position',
+  'attitude',
+  'battery',
+  'flight_status',
+  'alerts',
+  'video',
+  'dock',
+]);
 
 let alertSeq = 0;
+
+function extractSourceTimestamp(payload: unknown): number | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const p = payload as Record<string, unknown>;
+  if (typeof p.timestamp === 'number' && Number.isFinite(p.timestamp)) return p.timestamp;
+  if (typeof p.device_heartbeat_timestamp === 'number' && Number.isFinite(p.device_heartbeat_timestamp)) {
+    return p.device_heartbeat_timestamp;
+  }
+  if (typeof p.system_time === 'number' && Number.isFinite(p.system_time)) return p.system_time;
+  return null;
+}
 
 export interface TelemetryState {
   devices: DeviceInfo[];
   selectedDeviceId: string | null;
   data: Record<string, DeviceData>;
+  meta: Record<string, Record<string, AttributeMeta>>;
+  dynamicData: Record<string, Record<string, Record<string, unknown>>>;
   track: Record<string, TrackPoint[]>;
   alerts: RigAlert[];
   /** Bumped by panTo(); the map flies to the device when it sees a new seq. */
@@ -46,6 +77,7 @@ export interface TelemetryState {
   select: (deviceId: string) => void;
   panTo: (deviceId: string) => void;
   applyPayload: (deviceId: string, attribute: TelemetryAttribute, payload: unknown) => void;
+  applyWildcardEnvelope: (env: WildcardTelemetryEnvelope, bugFlags?: Set<BugId>) => void;
   pushAlert: (deviceId: string, alert: AlertPayload) => void;
   dismissAlert: (id: string) => void;
   reset: () => void;
@@ -56,17 +88,26 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
   selectedDeviceId: null,
   panRequest: null,
   data: {},
+  meta: {},
+  dynamicData: {},
   track: {},
   alerts: [],
 
   setDevices(devices) {
-    const { selectedDeviceId: current, data, track } = get();
+    const { selectedDeviceId: current, data, meta, dynamicData, track } = get();
     const ids = new Set(devices.map((d) => d.id));
     const stillThere = current !== null && ids.has(current);
     const firstDrone = devices.find((d) => d.type === 'drone')?.id ?? devices[0]?.id ?? null;
     const prune = <T,>(rec: Record<string, T>): Record<string, T> =>
       Object.fromEntries(Object.entries(rec).filter(([id]) => ids.has(id)));
-    set({ devices, selectedDeviceId: stillThere ? current : firstDrone, data: prune(data), track: prune(track) });
+    set({
+      devices,
+      selectedDeviceId: stillThere ? current : firstDrone,
+      data: prune(data),
+      meta: prune(meta),
+      dynamicData: prune(dynamicData),
+      track: prune(track),
+    });
   },
 
   select(deviceId) {
@@ -82,9 +123,30 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
       get().pushAlert(deviceId, payload as AlertPayload);
       return;
     }
+    const receivedAt = Date.now();
+    const sourceTimestamp = extractSourceTimestamp(payload);
+    const lagMs = sourceTimestamp !== null ? Math.max(0, receivedAt - sourceTimestamp) : 0;
+
     set((s) => {
       const next: DeviceData = { ...(s.data[deviceId] ?? {}), [attribute]: payload };
-      const patch: Partial<TelemetryState> = { data: { ...s.data, [deviceId]: next } };
+      const nextMeta = {
+        ...(s.meta[deviceId] ?? {}),
+        [attribute]: { receivedAt, sourceTimestamp, lagMs },
+      };
+      const patch: Partial<TelemetryState> = {
+        data: { ...s.data, [deviceId]: next },
+        meta: { ...s.meta, [deviceId]: nextMeta },
+      };
+      if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+        const prevDyn = s.dynamicData[deviceId] ?? {};
+        patch.dynamicData = {
+          ...s.dynamicData,
+          [deviceId]: {
+            ...prevDyn,
+            [attribute]: payload as Record<string, unknown>,
+          },
+        };
+      }
       if (attribute === 'global_position') {
         const p = (payload as GlobalPositionPayload).position;
         const prev = s.track[deviceId] ?? [];
@@ -93,6 +155,79 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
       }
       return patch;
     });
+  },
+
+  applyWildcardEnvelope(env, bugFlags) {
+    const staleClosureBug = bugFlags?.has('BUG-L2-TELEM-STALE-CLOSURE') ?? false;
+    const { deviceId, attribute, payload } = env;
+    const receivedAt = Date.now();
+    const sourceTimestamp = extractSourceTimestamp(payload);
+    const existingMeta = get().meta[deviceId]?.[attribute];
+
+    // Out-of-order guard: drop older packet unless simulator clock jumped back > 30s (reset).
+    if (
+      !staleClosureBug &&
+      sourceTimestamp !== null &&
+      existingMeta?.sourceTimestamp !== null &&
+      existingMeta?.sourceTimestamp !== undefined &&
+      sourceTimestamp < existingMeta.sourceTimestamp &&
+      existingMeta.sourceTimestamp - sourceTimestamp < 30_000
+    ) {
+      return;
+    }
+
+    const lagMs = sourceTimestamp !== null ? Math.max(0, receivedAt - sourceTimestamp) : 0;
+
+    set((s) => {
+      const nextMeta = {
+        ...(s.meta[deviceId] ?? {}),
+        [attribute]: { receivedAt, sourceTimestamp, lagMs },
+      };
+      const nextDynamic = {
+        ...(s.dynamicData[deviceId] ?? {}),
+        ...(payload && typeof payload === 'object' && !Array.isArray(payload)
+          ? { [attribute]: payload as Record<string, unknown> }
+          : {}),
+      };
+      const nextState: Partial<TelemetryState> = {
+        meta: { ...s.meta, [deviceId]: nextMeta },
+        dynamicData: { ...s.dynamicData, [deviceId]: nextDynamic },
+      };
+
+      // Bleed battery / global_position / flight_status into selected drone when mutant is active.
+      if (
+        staleClosureBug &&
+        s.selectedDeviceId &&
+        s.selectedDeviceId !== deviceId &&
+        (attribute === 'global_position' || attribute === 'battery' || attribute === 'flight_status')
+      ) {
+        const bleedTarget = s.selectedDeviceId;
+        const bled: DeviceData = { ...(s.data[bleedTarget] ?? {}), [attribute]: payload };
+        nextState.data = { ...s.data, [bleedTarget]: bled };
+      }
+
+      return nextState;
+    });
+
+    if (KNOWN_ATTRS.has(attribute)) {
+      if (attribute === 'alerts') {
+        get().pushAlert(deviceId, payload as AlertPayload);
+      } else {
+        set((s) => {
+          const nextData: DeviceData = { ...(s.data[deviceId] ?? {}), [attribute]: payload };
+          const patch: Partial<TelemetryState> = {
+            data: { ...s.data, [deviceId]: nextData },
+          };
+          if (attribute === 'global_position') {
+            const p = (payload as GlobalPositionPayload).position;
+            const prev = s.track[deviceId] ?? [];
+            const appended = [...prev, [p.longitude, p.latitude, p.elevation] as TrackPoint];
+            patch.track = { ...s.track, [deviceId]: appended.length > MAX_TRACK ? appended.slice(-MAX_TRACK) : appended };
+          }
+          return patch;
+        });
+      }
+    }
   },
 
   pushAlert(deviceId, alert) {
@@ -108,6 +243,15 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
   },
 
   reset() {
-    set({ devices: [], selectedDeviceId: null, data: {}, track: {}, alerts: [], panRequest: null });
+    set({
+      devices: [],
+      selectedDeviceId: null,
+      data: {},
+      meta: {},
+      dynamicData: {},
+      track: {},
+      alerts: [],
+      panRequest: null,
+    });
   },
 }));
