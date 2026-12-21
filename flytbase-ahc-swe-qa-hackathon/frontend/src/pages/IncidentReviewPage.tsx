@@ -83,7 +83,12 @@ export function IncidentReviewPage() {
         .map((a) => a.supersedesId!),
     );
     return bundle.annotations
-      .filter((a) => a.createdAt <= scrubTime && !supersededAtScrub.has(a.id))
+      .filter(
+        (a) =>
+          a.createdAt <= scrubTime &&
+          !supersededAtScrub.has(a.id) &&
+          !(a.status === 'resolved' && a.updatedAt <= scrubTime),
+      )
       .map((a) => ({ ...a, status: 'active' as const }));
   }, [bundle, scrubTime]);
 

@@ -101,12 +101,12 @@ export function DroneInspectorPanel({ now, viewerConnected, allowedDroneIds }: D
               className={`device-row ${selected ? 'selected' : ''}`}
               data-testid={deviceRowTestId(d.id)}
               onClick={() => {
-                select(d.id);
+                select(d.id, runtimeFlags);
                 panTo(d.id);
               }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' || e.key === ' ') {
-                  select(d.id);
+                  select(d.id, runtimeFlags);
                   panTo(d.id);
                 }
               }}

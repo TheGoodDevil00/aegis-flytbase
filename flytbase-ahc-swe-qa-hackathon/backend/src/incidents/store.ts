@@ -1016,6 +1016,13 @@ export class IncidentManager {
 
     const caption = (input.caption ?? '').trim();
     if (!caption) throw new IncidentError(400, 'caption_required');
+    if (
+      !input.coordinates ||
+      !Number.isFinite(input.coordinates.latitude) ||
+      !Number.isFinite(input.coordinates.longitude)
+    ) {
+      throw new IncidentError(400, 'coordinates_required');
+    }
     if (input.mediaDataUrl && input.mediaDataUrl.length > MAX_MEDIA_DATA_URL_LEN) {
       throw new IncidentError(400, 'media_too_large');
     }

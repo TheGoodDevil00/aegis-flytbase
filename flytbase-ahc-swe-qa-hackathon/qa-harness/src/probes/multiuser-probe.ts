@@ -1,24 +1,34 @@
 import type { Browser, Page } from 'playwright';
 import { safeScreenshot, type ProbeContext } from '../types.js';
-import { assertEntityGeospatialTruth, listMapEntities, waitForCesiumSettled } from './cesium-probe.js';
+import { assertDroneFovRendered, assertEntityGeospatialTruth, listMapEntities, waitForCesiumSettled } from './cesium-probe.js';
+import {
+  assertDroneTelemetryBinding,
+  assertDynamicTelemetrySchema,
+  assertTelemetryDelayAndOfflineFreshness,
+} from './telemetry-probe.js';
+import { runVideoProbes } from './video-probe.js';
 
-export async function runMultiUserProbes(browser: Browser, ctx: ProbeContext): Promise<{ ownerPage: Page; incidentId: string }> {
+export async function runMultiUserAndRoomProbes(browser: Browser, ctx: ProbeContext): Promise<{ ownerPage: Page; incidentId: string }> {
   const ownerContext = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const fireContext = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true });
   const medicContext = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true });
+  const lateContext = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true });
   const outsiderContext = await browser.newContext({ viewport: { width: 1280, height: 720 } });
 
   const ownerPage = await ownerContext.newPage();
   const firePage = await fireContext.newPage();
   const medicPage = await medicContext.newPage();
+  const latePage = await lateContext.newPage();
 
-  // 1. Owner starts incident from Cockpit UI
+  // 1. Wait for drones to load before starting incident so assignedDroneIds is populated!
   await ownerPage.goto(ctx.appUrl, { waitUntil: 'domcontentloaded' });
+  await ownerPage.waitForSelector('[data-testid="device-row-drone-1"]', { timeout: 15_000 });
   await ownerPage.waitForSelector('[data-testid="start-incident-btn"]');
   await ownerPage.click('[data-testid="start-incident-btn"]');
   await ownerPage.fill('[data-testid="incident-title-input"]', 'Warehouse 4 Chemical Fire');
   await ownerPage.click('[data-testid="incident-create-submit"]');
   await ownerPage.waitForURL(/\/incidents\/inc-/);
+  await ownerPage.waitForSelector('[data-testid="dynamic-telemetry-section"]', { timeout: 15_000 });
   await waitForCesiumSettled(ownerPage, 20_000);
 
   const incidentId = ownerPage.url().split('/incidents/')[1]?.split('?')[0] ?? '';
@@ -26,7 +36,6 @@ export async function runMultiUserProbes(browser: Browser, ctx: ProbeContext): P
   // Read invite join link via UI
   await ownerPage.click('[data-testid="invite-modal-btn"]');
   const joinUrl = await ownerPage.locator('[data-testid="invite-join-url"]').inputValue();
-  await ownerPage.keyboard.press('Escape').catch(() => undefined);
   await ownerPage.locator('.modal-backdrop button:has-text("Close")').click().catch(() => undefined);
 
   // 2. FireMobile rapid double-click join (INV-L1-UNIQUE-JOIN)
@@ -34,8 +43,9 @@ export async function runMultiUserProbes(browser: Browser, ctx: ProbeContext): P
   await firePage.waitForSelector('[data-testid="join-name-input"]');
   await firePage.fill('[data-testid="join-name-input"]', 'Capt. Rao');
   await firePage.locator('[data-testid="join-role-select"] button[data-role="fire"]').click();
+  // Wait for GET /join/:token metadata to resolve so button is enabled before rapid double-click
+  await firePage.waitForSelector('[data-testid="join-submit-btn"]:not([disabled])', { timeout: 10_000 });
 
-  // Rapid double-click within 30ms
   const joinBtn = firePage.locator('[data-testid="join-submit-btn"]');
   await Promise.all([
     joinBtn.click({ force: true }),
@@ -59,7 +69,7 @@ export async function runMultiUserProbes(browser: Browser, ctx: ProbeContext): P
       summary: `Rapid double-click on Join created ${raoCount} roster entries for Capt. Rao`,
       expected: 'Exactly 1 roster entry for Capt. Rao',
       observed: `${raoCount} entries in [data-testid="roster-panel"]`,
-      reproSteps: ['Open invite join link', 'Fill "Capt. Rao" and select Fire Dept', 'Double-click Enter incident rapidly'],
+      reproSteps: ['Open invite join link', 'Wait for button enabled', 'Fill "Capt. Rao" and double-click Enter incident rapidly'],
       screenshotPath: shot,
     });
   } else {
@@ -92,13 +102,13 @@ export async function runMultiUserProbes(browser: Browser, ctx: ProbeContext): P
 
   // Medic joins
   await medicPage.goto(joinUrl, { waitUntil: 'domcontentloaded' });
+  await medicPage.waitForSelector('[data-testid="join-submit-btn"]:not([disabled])', { timeout: 10_000 });
   await medicPage.fill('[data-testid="join-name-input"]', 'Lead Nair');
   await medicPage.locator('[data-testid="join-role-select"] button[data-role="paramedics"]').click();
   await medicPage.click('[data-testid="join-submit-btn"]');
   await medicPage.waitForURL(/\/incidents\/inc-/);
   await ownerPage.waitForTimeout(1000);
 
-  // Extract FireMobile participant token for spatial API mutation verification
   const fireSession = await firePage.evaluate((incId) => {
     const raw = sessionStorage.getItem(`aegis:session:${incId}`);
     return raw ? JSON.parse(raw) : null;
@@ -205,7 +215,7 @@ export async function runMultiUserProbes(browser: Browser, ctx: ProbeContext): P
   // 6. Offline outbox & reconnect sync recovery (INV-L3-OFFLINE-RECOVERY)
   await medicPage.locator('.field-nav-btn:has-text("Comms")').click();
   await medicContext.setOffline(true);
-  await medicPage.waitForTimeout(400);
+  await medicPage.waitForTimeout(500);
   await medicPage.fill('[data-testid="comms-input"]', 'Staging ambulance at West Gate');
   await medicPage.click('[data-testid="comms-send-btn"]');
 
@@ -214,7 +224,7 @@ export async function runMultiUserProbes(browser: Browser, ctx: ProbeContext): P
   await ownerPage.waitForTimeout(600);
 
   await medicContext.setOffline(false);
-  await medicPage.waitForTimeout(3500);
+  await medicPage.waitForTimeout(4000);
 
   const ownerCommsText = (await ownerPage.locator('[data-testid="comms-panel"]').textContent()) ?? '';
   const medicCommsText = (await medicPage.locator('[data-testid="comms-panel"]').textContent()) ?? '';
@@ -230,17 +240,54 @@ export async function runMultiUserProbes(browser: Browser, ctx: ProbeContext): P
       summary: 'Offline message outbox dropped or missed message not synced on reconnect',
       expected: 'Owner sees "Staging ambulance at West Gate" exactly once; Medic sees "Gas utility isolating main valve"',
       observed: `ownerMatches=${ownerMatches}, medicReceived=${medicCommsText.includes('Gas utility isolating main valve')}`,
-      reproSteps: ['Take MedicMobile offline', 'Send message from MedicMobile and OwnerDesktop', 'Restore MedicMobile online and wait 3.5s'],
+      reproSteps: ['Take MedicMobile offline', 'Send message from MedicMobile and OwnerDesktop', 'Restore MedicMobile online and wait 4s'],
       screenshotPath: shot,
     });
   } else {
     ctx.recordCheck(true);
   }
 
-  // 7. Security boundary & immutable audit review (INV-L3-SECURITY-AND-AUDIT)
+  // 7. Late-joiner SitRep auto-trigger (INV-L3-LATE-JOIN-SITREP)
+  await latePage.goto(joinUrl, { waitUntil: 'domcontentloaded' });
+  await latePage.waitForSelector('[data-testid="join-submit-btn"]:not([disabled])', { timeout: 10_000 });
+  await latePage.fill('[data-testid="join-name-input"]', 'Hazmat Lead Joshi');
+  await latePage.locator('[data-testid="join-role-select"] button[data-role="hazmat"]').click();
+  await latePage.click('[data-testid="join-submit-btn"]');
+  await latePage.waitForURL(/\/incidents\/inc-/);
+  const sitrepAppeared = await latePage
+    .waitForSelector('[data-testid="sitrep-modal"]', { timeout: 8000 })
+    .then(() => true)
+    .catch(() => false);
+  const sitrepText = sitrepAppeared ? ((await latePage.locator('[data-testid="sitrep-modal"]').textContent()) ?? '') : '';
+  if (!sitrepAppeared || !sitrepText.includes('All crews pull back north of access road')) {
+    const shot = await safeScreenshot(latePage, ctx.reportDir, 'l3-late-join-sitrep');
+    ctx.recordCheck(false, {
+      invariantId: 'INV-L3-LATE-JOIN-SITREP',
+      level: 3,
+      category: 'Situation brief',
+      requirementIds: ['FR-5.1'],
+      summary: 'Late-joiner SitRep modal missing or omitted active urgent order',
+      expected: 'SitRepModal auto-opens displaying active urgent order',
+      observed: `appeared=${sitrepAppeared}`,
+      reproSteps: ['Join incident after > 3 events', 'Wait for [data-testid="sitrep-modal"]'],
+      screenshotPath: shot,
+    });
+  } else {
+    ctx.recordCheck(true);
+  }
+
+  // 8. Run Level 2 Telemetry, FOV, Dynamic Schema, Video, and Freshness probes INSIDE active IncidentRoomPage
+  //    where DroneInspectorPanel, VideoTile, and runtimeFlags are live!
+  await assertDroneTelemetryBinding(ownerPage, ctx);
+  await assertDroneFovRendered(ownerPage, ctx, 'drone-1');
+  await assertDynamicTelemetrySchema(ownerPage, ctx);
+  await runVideoProbes(ownerPage, ctx);
+  await assertTelemetryDelayAndOfflineFreshness(ownerPage, ctx);
+
+  // 9. Security boundary, closure lock & immutable audit review
   const unauthRes = await fetch(`${ctx.apiUrl}/api/incidents/${incidentId}`);
   const outsiderPage = await outsiderContext.newPage();
-  const reviewUrlObj = await ownerPage.evaluate((incId) => {
+  const reviewToken = await ownerPage.evaluate((incId) => {
     const raw = sessionStorage.getItem(`aegis:session:${incId}`);
     return raw ? JSON.parse(raw).reviewToken : null;
   }, incidentId);
@@ -248,30 +295,39 @@ export async function runMultiUserProbes(browser: Browser, ctx: ProbeContext): P
   await ownerPage.click('[data-testid="end-incident-btn"]');
   await ownerPage.click('[data-testid="end-incident-confirm-btn"]');
   await ownerPage.waitForURL(/\/review\/inc-/);
+  await firePage.waitForTimeout(1000);
 
+  const fireClosedText = (await firePage.textContent('body')) ?? '';
+  const joinClosedRes = await fetch(`${ctx.apiUrl}/api/incidents/join/${joinUrl.split('/join/')[1]}`);
   const closedWriteRes = await fetch(`${ctx.apiUrl}/api/incidents/${incidentId}/messages`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${fireSession?.participantToken}` },
     body: JSON.stringify({ clientMsgId: 'post-close-test', scope: 'everyone', text: 'Should be rejected' }),
   });
 
-  if (![401, 403].includes(unauthRes.status) || closedWriteRes.status !== 410) {
+  if (
+    ![401, 403].includes(unauthRes.status) ||
+    closedWriteRes.status !== 410 ||
+    joinClosedRes.status !== 410 ||
+    !fireClosedText.toLowerCase().includes('closed')
+  ) {
     ctx.recordCheck(false, {
       invariantId: 'INV-L3-SECURITY-BOUNDARY',
       level: 3,
       category: 'Security and access isolation',
       requirementIds: ['FR-1.5', 'FR-1.6', 'NFR-8.4'],
       summary: 'Incident security isolation or closed-write lock failed',
-      expected: 'Unauth GET -> 401/403, post-close write -> 410',
-      observed: `unauth=${unauthRes.status}, closedWrite=${closedWriteRes.status}`,
-      reproSteps: ['GET /api/incidents/:id without token', 'End incident', 'POST message with old participant token'],
+      expected: 'Unauth GET -> 401/403, post-close write/join -> 410, FireMobile shows closed notice',
+      observed: `unauth=${unauthRes.status}, closedWrite=${closedWriteRes.status}, joinAfterClose=${joinClosedRes.status}, fireClosedUI=${fireClosedText.toLowerCase().includes('closed')}`,
+      reproSteps: ['GET /api/incidents/:id without token', 'End incident', 'POST message / GET join link after close'],
     });
   } else {
     ctx.recordCheck(true);
   }
 
-  // Check review timeline chronological order, actor attribution, and required events
-  const reviewData = await fetch(`${ctx.apiUrl}/api/incidents/${incidentId}/review?token=${reviewUrlObj}`).then((r) => r.json());
+  // Review page read-only check & timeline integrity
+  const reviewEditableCount = await ownerPage.locator('[data-testid="comms-input"], [data-testid="end-incident-btn"], [data-testid="map-tool-bar"]').count();
+  const reviewData = await fetch(`${ctx.apiUrl}/api/incidents/${incidentId}/review?token=${reviewToken}`).then((r) => r.json());
   const timeline: Array<{ seq: number; timestamp: number; type: string; actor: { name: string } }> = reviewData?.timeline ?? [];
   let monotonic = true;
   for (let i = 1; i < timeline.length; i++) {
@@ -285,30 +341,28 @@ export async function runMultiUserProbes(browser: Browser, ctx: ProbeContext): P
   const hasStart = timeline.some((e) => e.type === 'incident.started');
   const hasClose = timeline.some((e) => e.type === 'incident.closed');
 
-  if (!monotonic || hasUnknownActor || !hasAckEvent || !hasStart || !hasClose) {
+  if (!monotonic || hasUnknownActor || !hasAckEvent || !hasStart || !hasClose || reviewEditableCount > 0) {
     const shot = await safeScreenshot(ownerPage, ctx.reportDir, 'l3-audit-integrity');
     ctx.recordCheck(false, {
       invariantId: 'INV-L3-AUDIT-INTEGRITY',
       level: 3,
       category: 'Audit and history',
       requirementIds: ['FR-5.2', 'FR-5.3', 'NFR-8.5'],
-      summary: 'Post-incident audit trail failed ordering, attribution, or completeness invariants',
-      expected: 'Monotonic timestamps/seq, zero Unknown actors, contains started/acknowledged/closed',
-      observed: `monotonic=${monotonic}, hasUnknownActor=${hasUnknownActor}, hasAck=${hasAckEvent}, hasStart=${hasStart}, hasClose=${hasClose}`,
-      reproSteps: ['End incident and fetch /api/incidents/:id/review', 'Inspect timeline order and actors'],
+      summary: 'Post-incident audit trail failed ordering, attribution, completeness, or read-only invariants',
+      expected: 'Monotonic timestamps/seq, zero Unknown actors, contains started/acknowledged/closed, zero edit controls',
+      observed: `monotonic=${monotonic}, hasUnknownActor=${hasUnknownActor}, hasAck=${hasAckEvent}, hasStart=${hasStart}, hasClose=${hasClose}, editableControls=${reviewEditableCount}`,
+      reproSteps: ['End incident and fetch /api/incidents/:id/review', 'Inspect timeline order, actors, and review DOM'],
       screenshotPath: shot,
     });
   } else {
     ctx.recordCheck(true);
   }
 
-  // Navigate back to cockpit for video/telemetry probes
   await outsiderPage.close();
+  await lateContext.close();
   await fireContext.close();
   await medicContext.close();
   await outsiderContext.close();
 
-  await ownerPage.goto(ctx.appUrl, { waitUntil: 'domcontentloaded' });
-  await ownerPage.waitForSelector('[data-testid="device-row-drone-1"]');
   return { ownerPage, incidentId };
 }

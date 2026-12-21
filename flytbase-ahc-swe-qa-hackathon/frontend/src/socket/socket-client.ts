@@ -205,7 +205,7 @@ export class SocketClient {
   syncIncidentSince<T = unknown>(lastSeq: number): Promise<T | null> {
     return new Promise((resolve) => {
       if (!this.socket?.connected) return resolve(null);
-      const timer = setTimeout(() => resolve(null), 5000);
+      const timer = setTimeout(() => resolve(null), 1500);
       this.socket.emit(INCIDENT_SOCKET_EVENTS.SYNC_SINCE, { lastSeq }, (res: T) => {
         clearTimeout(timer);
         resolve(res);

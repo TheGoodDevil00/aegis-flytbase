@@ -59,10 +59,11 @@ export function useVideoHealth(
     };
 
     const el = videoRef.current as VideoWithRVFC | null;
+    const hasRVFC = Boolean(el && typeof el.requestVideoFrameCallback === 'function');
     let rvfcId: number | null = null;
     let cancelled = false;
 
-    if (el && typeof el.requestVideoFrameCallback === 'function') {
+    if (hasRVFC && el) {
       const onFrame = (_now: number, meta: { presentedFrames?: number; mediaTime?: number }) => {
         if (cancelled) return;
         const mt = meta?.mediaTime ?? -1;
@@ -74,13 +75,13 @@ export function useVideoHealth(
         }
         rvfcId = el.requestVideoFrameCallback!(onFrame);
       };
-      rvfcId = el.requestVideoFrameCallback(onFrame);
+      rvfcId = el.requestVideoFrameCallback!(onFrame);
     }
 
     const interval = setInterval(() => {
       const now = Date.now();
       const v = videoRef.current as VideoWithRVFC | null;
-      if (v) {
+      if (!hasRVFC && v) {
         const qualityFrames = v.getVideoPlaybackQuality?.()?.totalVideoFrames ?? -1;
         const ct = v.currentTime;
         if (

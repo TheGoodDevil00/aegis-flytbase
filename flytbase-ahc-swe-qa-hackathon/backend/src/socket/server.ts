@@ -57,31 +57,45 @@ export function attachSocket(httpServer: HttpServer, deps: SocketDeps): SocketHu
   const incidentParticipantRoom = (incidentId: string, participantId: string) =>
     `incident:${incidentId}:participant:${participantId}`;
 
-  const socketIncidentSession = new WeakMap<Socket, { incidentId: string; participantId: string }>();
+  const socketIncidentSession = new WeakMap<Socket, { incidentId: string; participantId: string; denied?: boolean }>();
+  const deniedSockets = new WeakSet<Socket>();
+
+  const leaveAllIncidentRooms = (socket: Socket, incidentId: string) => {
+    const prefix = `incident:${incidentId}`;
+    for (const room of Array.from(socket.rooms)) {
+      if (room === prefix || room.startsWith(`${prefix}:`)) {
+        socket.leave(room);
+      }
+    }
+  };
 
   const attachIncidentRoom = (socket: Socket, token: string): { ok: boolean; incidentId?: string; participantId?: string; error?: string } => {
     if (!deps.incidents) return { ok: false, error: 'incidents_unavailable' };
     const resolved = deps.incidents.resolveToken(token);
     if (!resolved || !resolved.participantId) {
+      deniedSockets.add(socket);
       socket.emit(INCIDENT_SOCKET_EVENTS.CLOSED, { error: 'invalid_token' });
       return { ok: false, error: 'invalid_token' };
     }
     const inc = deps.incidents.getIncidentRecord(resolved.incidentId);
     if (!inc || inc.status === 'closed') {
+      deniedSockets.add(socket);
       socket.emit(INCIDENT_SOCKET_EVENTS.CLOSED, { incidentId: resolved.incidentId, error: 'incident_closed' });
       return { ok: false, error: 'incident_closed' };
     }
     const participant = deps.incidents.getParticipant(resolved.incidentId, resolved.participantId);
     if (!participant || participant.leftAt !== null) {
+      deniedSockets.add(socket);
       return { ok: false, error: 'participant_not_active' };
     }
 
     const prev = socketIncidentSession.get(socket);
     if (prev && (prev.incidentId !== resolved.incidentId || prev.participantId !== resolved.participantId)) {
-      socket.leave(incidentRoom(prev.incidentId));
+      leaveAllIncidentRooms(socket, prev.incidentId);
       deps.incidents.markDisconnected(prev.incidentId, prev.participantId, socket.id);
     }
 
+    deniedSockets.delete(socket);
     socket.join(incidentRoom(resolved.incidentId));
     socket.join(incidentRoleRoom(resolved.incidentId, participant.role));
     if (participant.role === 'command' || participant.isOwner) {
@@ -128,13 +142,18 @@ export function attachSocket(httpServer: HttpServer, deps: SocketDeps): SocketHu
       socket.emit(RUNTIME_FLAGS_EVENT, deps.bugs.activeIds());
     }
 
-    const authToken = typeof socket.handshake.auth?.incidentToken === 'string' ? socket.handshake.auth.incidentToken : null;
-    if (authToken && deps.incidents) {
-      attachIncidentRoom(socket, authToken);
+    const hasAuthToken = typeof socket.handshake.auth?.incidentToken === 'string' && socket.handshake.auth.incidentToken.length > 0;
+    if (hasAuthToken && deps.incidents) {
+      const res = attachIncidentRoom(socket, socket.handshake.auth.incidentToken as string);
+      if (!res.ok) {
+        deniedSockets.add(socket);
+        socket.disconnect(true);
+        return;
+      }
     }
 
     socket.on(CLIENT_EVENTS.SUBSCRIBE, async ({ topic }: { topic: string }) => {
-      if (typeof topic !== 'string') return;
+      if (typeof topic !== 'string' || deniedSockets.has(socket)) return;
       const session = socketIncidentSession.get(socket);
       const parsed = parseTopic(topic);
       if (session && parsed && deps.incidents) {
@@ -153,7 +172,7 @@ export function attachSocket(httpServer: HttpServer, deps: SocketDeps): SocketHu
     });
 
     socket.on(CLIENT_EVENTS.SUBSCRIBE_DEVICE, async ({ orgId, deviceId }: { orgId: string; deviceId: string }) => {
-      if (typeof orgId !== 'string' || typeof deviceId !== 'string') return;
+      if (typeof orgId !== 'string' || typeof deviceId !== 'string' || deniedSockets.has(socket)) return;
       const session = socketIncidentSession.get(socket);
       if (session && deps.incidents) {
         const allDevices = deps.getDevices ? await deps.getDevices() : [];
@@ -194,7 +213,7 @@ export function attachSocket(httpServer: HttpServer, deps: SocketDeps): SocketHu
     socket.on(INCIDENT_SOCKET_EVENTS.LEAVE_ROOM, () => {
       const session = socketIncidentSession.get(socket);
       if (!session) return;
-      socket.leave(incidentRoom(session.incidentId));
+      leaveAllIncidentRooms(socket, session.incidentId);
       deps.incidents?.markDisconnected(session.incidentId, session.participantId, socket.id);
       socketIncidentSession.delete(socket);
     });
@@ -215,8 +234,23 @@ export function attachSocket(httpServer: HttpServer, deps: SocketDeps): SocketHu
 
     socket.on(CLIENT_EVENTS.COMMAND, async (cmd: Command, ack?: (a: CommandAck) => void) => {
       const reply = (a: CommandAck) => ack?.(a);
+      if (deniedSockets.has(socket)) {
+        return reply({ ok: false, error: 'unauthorized' });
+      }
       if (!cmd || typeof cmd.deviceId !== 'string' || typeof cmd.type !== 'string') {
         return reply({ ok: false, error: 'invalid command' });
+      }
+      const session = socketIncidentSession.get(socket);
+      if (session && deps.incidents) {
+        const p = deps.incidents.getParticipant(session.incidentId, session.participantId);
+        const canCommand = p && (p.isOwner || p.role === 'drone_ops' || p.role === 'command');
+        if (!canCommand) {
+          return reply({ ok: false, error: 'forbidden' });
+        }
+        const allDevices = deps.getDevices ? await deps.getDevices() : [];
+        if (!deps.incidents.isDeviceAuthorized(session.incidentId, cmd.deviceId, allDevices)) {
+          return reply({ ok: false, error: 'device_not_authorized' });
+        }
       }
       reply(await deps.onCommand(cmd));
     });

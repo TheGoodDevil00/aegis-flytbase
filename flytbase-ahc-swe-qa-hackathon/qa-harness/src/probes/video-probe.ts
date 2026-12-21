@@ -168,7 +168,10 @@ export async function runVideoProbes(page: Page, ctx: ProbeContext): Promise<voi
       sample1.streamTrackId !== sample2.streamTrackId;
     const chromaShifted = rgbDistance(sample1.meanRgbEnd, sample2.meanRgbEnd) > 3.5;
 
-    if (!headerSwitched || (!urlChanged && !trackChanged && !chromaShifted)) {
+    const hasStreamIdentity = (sample1.streamUrlAttr !== null && sample2.streamUrlAttr !== null) || (sample1.streamTrackId !== null && sample2.streamTrackId !== null);
+    const streamActuallySwitched = hasStreamIdentity ? (urlChanged || trackChanged) : chromaShifted;
+
+    if (!headerSwitched || !streamActuallySwitched) {
       const shot = await safeScreenshot(page, ctx.reportDir, 'vid-drone-switch-stuck');
       ctx.recordCheck(false, {
         invariantId: 'INV-VID-DRONE-SWITCH',
@@ -176,7 +179,7 @@ export async function runVideoProbes(page: Page, ctx: ProbeContext): Promise<voi
         category: 'Video and media',
         requirementIds: ['FR-3.1', 'FR-3.2'],
         summary: 'Switching from Drone 1 to Drone 2 retained stale stream',
-        expected: 'Header shows Drone 2 AND stream URL/track/content shifts to Drone 2 feed',
+        expected: 'Header shows Drone 2 AND stream URL/track switches to Drone 2 feed',
         observed: `header="${sample2.headerText}", url1=${sample1.streamUrlAttr}, url2=${sample2.streamUrlAttr}, trackChanged=${trackChanged}, chromaDelta=${rgbDistance(sample1.meanRgbEnd, sample2.meanRgbEnd).toFixed(1)}`,
         reproSteps: ['Select Drone 1 and verify stream', 'Click Drone 2', 'Compare stream URL, MediaStreamTrack ID, and RGB signature'],
         screenshotPath: shot,

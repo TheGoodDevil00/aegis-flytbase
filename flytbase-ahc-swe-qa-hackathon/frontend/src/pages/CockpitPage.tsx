@@ -2,10 +2,11 @@ import { Suspense, lazy, useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { DEVICES_TOPIC } from '@cockpit/protocol';
 import type { DeviceInfo, IncidentRecord } from '@cockpit/protocol';
-import { apiFetch } from '../api/client';
+import { apiFetch, onRuntimeFlagsHeader } from '../api/client';
 import { config } from '../config';
 import { useDeviceSubscriptions } from '../hooks/useDeviceSubscriptions';
 import { socketClient } from '../socket/socket-client';
+import { useIncidentStore } from '../store/incident.store';
 import { useTelemetryStore } from '../store/telemetry.store';
 import { TESTIDS } from '../testids';
 import { AlertToasts } from '../components/AlertToasts';
@@ -25,6 +26,8 @@ export function CockpitPage() {
   const [activeIncidents, setActiveIncidents] = useState<IncidentRecord[]>([]);
 
   useEffect(() => {
+    const unsubFlagsHeader = onRuntimeFlagsHeader((flags) => useIncidentStore.getState().setRuntimeFlags(flags));
+    const unsubFlagsSocket = socketClient.onRuntimeFlags((flags) => useIncidentStore.getState().setRuntimeFlags(flags));
     socketClient.connect(config.apiUrl, config.orgId);
     const unsubscribe = socketClient.subscribe(DEVICES_TOPIC, (payload) => {
       if (Array.isArray(payload)) setDevices(payload as DeviceInfo[]);
@@ -43,6 +46,8 @@ export function CockpitPage() {
     const timer = setInterval(loadActive, 5000);
     return () => {
       clearInterval(timer);
+      unsubFlagsHeader();
+      unsubFlagsSocket();
       unsubscribe();
       socketClient.disconnect();
     };

@@ -319,4 +319,62 @@ describe('incident lifecycle, security, real-time sync, and immutable review', (
     fireSock.close();
     medicSock.close();
   });
+
+  it('enforces hardened security checks on invalid socket tokens, external commands, left tokens, and observation coordinates', async () => {
+    // 1. Invalid incidentToken socket gets disconnected immediately
+    const badSock = ioc(baseUrl, { auth: { incidentToken: 'bogus-token' }, transports: ['websocket'], reconnection: false });
+    const disconnected = await new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => resolve(false), 1500);
+      badSock.on('disconnect', () => {
+        clearTimeout(timer);
+        resolve(true);
+      });
+    });
+    expect(disconnected).toBe(true);
+    badSock.close();
+
+    // 2. Non-pilot responder cannot issue drone commands via Socket.IO
+    const inc = await request(app.app).post('/api/incidents').send({
+      title: 'Security Check',
+      location: { latitude: 18.56, longitude: 73.69 },
+      assignedDroneIds: ['drone-1'],
+    });
+    const join = await request(app.app).post(`/api/incidents/join/${inc.body.joinToken}`).send({
+      name: 'Field Sec',
+      role: 'fire',
+      deviceMode: 'field',
+    });
+    const fireTok = join.body.participantToken as string;
+    const sock = await connect({ incidentToken: fireTok });
+    const cmdAck = await new Promise<{ ok: boolean; error?: string }>((r) =>
+      sock.emit(CLIENT_EVENTS.COMMAND, { deviceId: 'drone-1', type: 'takeoff' }, r),
+    );
+    expect(cmdAck.ok).toBe(false);
+    expect(cmdAck.error).toBe('forbidden');
+    sock.close();
+
+    // 3. Observation without valid coordinates returns 400
+    const badObs = await request(app.app)
+      .post(`/api/incidents/${inc.body.incident.id}/observations`)
+      .set('authorization', `Bearer ${fireTok}`)
+      .send({ clientObsId: 'obs-bad', caption: 'Missing coords', category: 'hazard' });
+    expect(badObs.status).toBe(400);
+
+    // 4. Participant who left cannot mutate incident state, but can still view review
+    const leaveRes = await request(app.app)
+      .post(`/api/incidents/${inc.body.incident.id}/leave`)
+      .set('authorization', `Bearer ${fireTok}`);
+    expect(leaveRes.status).toBe(200);
+
+    const postLeaveWrite = await request(app.app)
+      .post(`/api/incidents/${inc.body.incident.id}/messages`)
+      .set('authorization', `Bearer ${fireTok}`)
+      .send({ clientMsgId: 'after-leave', scope: 'everyone', text: 'Should fail' });
+    expect(postLeaveWrite.status).toBe(403);
+
+    const postLeaveReview = await request(app.app)
+      .get(`/api/incidents/${inc.body.incident.id}/review`)
+      .set('authorization', `Bearer ${fireTok}`);
+    expect(postLeaveReview.status).toBe(200);
+  });
 });

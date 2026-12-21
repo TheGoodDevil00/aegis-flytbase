@@ -157,6 +157,8 @@ export interface IncidentStoreState {
   reset: () => void;
 }
 
+let flushInFlight = false;
+
 export const useIncidentStore = create<IncidentStoreState>((set, get) => ({
   session: null,
   incident: null,
@@ -540,59 +542,93 @@ export const useIncidentStore = create<IncidentStoreState>((set, get) => ({
   },
 
   async flushOutboxAndSync() {
-    const { session, incident, outbox, __runtimeFlags } = get();
-    if (!session || !incident) return;
+    if (flushInFlight) return;
+    flushInFlight = true;
+    try {
+      const { session, incident, outbox, __runtimeFlags } = get();
+      if (!session || !incident) return;
 
-    const synced = await socketClient.syncIncidentSince<{
-      latestSeq: number;
-      events: AuditEvent[];
-      messages: IncidentMessage[];
-      annotations: SpatialAnnotation[];
-      participants: Participant[];
-      droneRequests: DroneViewRequest[];
-      observations: FieldObservation[];
-    }>(incident.latestSeq);
+      type SyncPayload = {
+        latestSeq: number;
+        events: AuditEvent[];
+        messages: IncidentMessage[];
+        annotations: SpatialAnnotation[];
+        participants: Participant[];
+        droneRequests: DroneViewRequest[];
+        observations: FieldObservation[];
+      };
 
-    if (synced && Array.isArray(synced.messages)) {
-      set((s) => ({
-        incident: s.incident ? { ...s.incident, latestSeq: Math.max(s.incident.latestSeq, synced.latestSeq) } : s.incident,
-        messages: synced.messages,
-        annotations: synced.annotations,
-        participants: synced.participants,
-        droneRequests: synced.droneRequests,
-        observations: synced.observations,
-        recentEvents: [
-          ...s.recentEvents,
-          ...synced.events.filter((e) => !s.recentEvents.some((ex) => ex.id === e.id)),
-        ].slice(-150),
-      }));
-    }
-
-    if (outbox.length === 0) return;
-
-    // Deliberate toggleable defect: discard offline outbox on reconnect.
-    if (__runtimeFlags.has('BUG-L3-RECONNECT-LOST-AUDIT')) {
-      set({ outbox: [], queuedMessageIds: new Set() });
-      return;
-    }
-
-    const remaining: OutboxItem[] = [];
-    for (const item of outbox) {
-      try {
-        const res = await apiFetch<Record<string, unknown>>(item.endpoint, {
-          method: item.method ?? 'POST',
-          body: item.body,
-          token: session.participantToken,
-        });
-        if (res.message) get().applyPatch({ type: 'message', payload: res.message });
-        if (res.annotation) get().applyPatch({ type: 'annotation', payload: res.annotation });
-        if (res.participant) get().applyPatch({ type: 'participant', payload: res.participant });
-      } catch (err) {
-        if (isNetworkFailure(err)) remaining.push(item);
+      let synced = await socketClient.syncIncidentSince<SyncPayload>(incident.latestSeq);
+      if (!synced || !Array.isArray(synced.messages)) {
+        try {
+          const bundle = await apiFetch<IncidentStateBundle>(`/api/incidents/${encodeURIComponent(incident.id)}`, {
+            token: session.participantToken,
+          });
+          synced = {
+            latestSeq: bundle.incident.latestSeq,
+            events: bundle.recentEvents,
+            messages: bundle.messages,
+            annotations: bundle.annotations,
+            participants: bundle.participants,
+            droneRequests: bundle.droneRequests,
+            observations: bundle.observations,
+          };
+        } catch {
+          synced = null;
+        }
       }
+
+      if (synced && Array.isArray(synced.messages)) {
+        set((s) => {
+          // Preserve still-queued optimistic messages so they don't vanish before outbox flushes.
+          const serverClientIds = new Set(synced!.messages.map((m) => m.clientMsgId));
+          const pendingOptimistic = s.messages.filter(
+            (m) => s.queuedMessageIds.has(m.clientMsgId) && !serverClientIds.has(m.clientMsgId),
+          );
+          return {
+            incident: s.incident ? { ...s.incident, latestSeq: Math.max(s.incident.latestSeq, synced!.latestSeq) } : s.incident,
+            messages: [...synced!.messages, ...pendingOptimistic],
+            annotations: synced!.annotations,
+            participants: synced!.participants,
+            droneRequests: synced!.droneRequests,
+            observations: synced!.observations,
+            recentEvents: [
+              ...s.recentEvents,
+              ...synced!.events.filter((e) => !s.recentEvents.some((ex) => ex.id === e.id)),
+            ].slice(-150),
+          };
+        });
+      }
+
+      const currentOutbox = get().outbox;
+      if (currentOutbox.length === 0) return;
+
+      // Deliberate toggleable defect: discard offline outbox on reconnect.
+      if (__runtimeFlags.has('BUG-L3-RECONNECT-LOST-AUDIT')) {
+        set({ outbox: [], queuedMessageIds: new Set() });
+        return;
+      }
+
+      const remaining: OutboxItem[] = [];
+      for (const item of currentOutbox) {
+        try {
+          const res = await apiFetch<Record<string, unknown>>(item.endpoint, {
+            method: item.method ?? 'POST',
+            body: item.body,
+            token: session.participantToken,
+          });
+          if (res.message) get().applyPatch({ type: 'message', payload: res.message });
+          if (res.annotation) get().applyPatch({ type: 'annotation', payload: res.annotation });
+          if (res.participant) get().applyPatch({ type: 'participant', payload: res.participant });
+        } catch (err) {
+          if (isNetworkFailure(err)) remaining.push(item);
+        }
+      }
+      const stillQueued = new Set(remaining.filter((r) => r.kind === 'message').map((r) => r.id));
+      set({ outbox: remaining, queuedMessageIds: stillQueued });
+    } finally {
+      flushInFlight = false;
     }
-    const stillQueued = new Set(remaining.filter((r) => r.kind === 'message').map((r) => r.id));
-    set({ outbox: remaining, queuedMessageIds: stillQueued });
   },
 
   reset() {

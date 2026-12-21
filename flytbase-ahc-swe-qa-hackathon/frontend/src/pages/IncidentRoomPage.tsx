@@ -83,6 +83,7 @@ export function IncidentRoomPage() {
 
   const devices = useTelemetryStore((s) => s.devices);
   const setDevices = useTelemetryStore((s) => s.setDevices);
+  const telemetryMeta = useTelemetryStore((s) => s.meta);
 
   const [loadError, setLoadError] = useState<string | null>(null);
   const [viewerConnected, setViewerConnected] = useState(() => socketClient.status === 'connected');
@@ -95,11 +96,21 @@ export function IncidentRoomPage() {
   const [draftTeam, setDraftTeam] = useState<AgencyRole | ''>('');
   const [directTarget, setDirectTarget] = useState<Participant | null>(null);
   const [pendingFrame, setPendingFrame] = useState<{ dataUrl: string; deviceId: string } | null>(null);
+  const [requestedCommsTab, setRequestedCommsTab] = useState<{ tab: 'messages' | 'observations' | 'requests'; seq: number } | null>(null);
+  const [dismissedDataSaverHint, setDismissedDataSaverHint] = useState(false);
 
   const autoSitrepShownRef = useRef(false);
   const wasConnectedRef = useRef(false);
 
   const isFieldMode = viewModeOverride === 'field' || (viewModeOverride === 'auto' && isNarrow);
+  const highLagDetected = useMemo(() => {
+    for (const perDevice of Object.values(telemetryMeta)) {
+      for (const m of Object.values(perDevice)) {
+        if (m.lagMs > 2500) return true;
+      }
+    }
+    return false;
+  }, [telemetryMeta]);
 
   useEffect(() => {
     const saved = loadIncidentSession(incidentId);
@@ -341,6 +352,90 @@ export function IncidentRoomPage() {
 
   const activeZones = annotations.filter((a) => a.status === 'active' && (a.kind === 'hazard_zone' || a.kind === 'no_go_line'));
 
+  const draftCard =
+    mapTool.mode !== 'select' && mapTool.mode !== 'set_my_position' && mapTool.mode !== 'request_drone' ? (
+      <div className="map-draft-card">
+        <div style={{ fontSize: 12, fontWeight: 600 }}>
+          {mapTool.draftPoints.length === 0
+            ? 'Tap map to place point'
+            : `${mapTool.draftPoints.length} point${mapTool.draftPoints.length === 1 ? '' : 's'} placed`}
+        </div>
+        <input
+          type="text"
+          className="field-input"
+          placeholder="Label (for example: North boundary)"
+          value={draftLabel}
+          onChange={(e) => setDraftLabel(e.target.value)}
+        />
+        {(mapTool.mode === 'hazard_zone' || mapTool.mode === 'search_sector') && activeZones.length > 0 && (
+          <select
+            className="field-select"
+            value={mapTool.supersedesId ?? ''}
+            onChange={(e) => useIncidentStore.getState().setMapToolMode(mapTool.mode, e.target.value || undefined)}
+          >
+            <option value="">Create new boundary</option>
+            {activeZones.map((z) => (
+              <option key={z.id} value={z.id}>
+                Update: {z.label} (v{z.version})
+              </option>
+            ))}
+          </select>
+        )}
+        {(mapTool.mode === 'hazard_zone' || mapTool.mode === 'search_sector') && (
+          <select className="field-select" value={draftTeam} onChange={(e) => setDraftTeam(e.target.value as AgencyRole | '')}>
+            <option value="">No assigned team</option>
+            <option value="fire">Fire Dept</option>
+            <option value="hazmat">Hazmat / Utility</option>
+            <option value="police">Police</option>
+            <option value="paramedics">Paramedics</option>
+          </select>
+        )}
+        <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+          <button type="button" className="btn btn-small" onClick={() => useIncidentStore.getState().setMapToolMode('select')}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary btn-small"
+            disabled={mapTool.draftPoints.length < minPoints || !draftLabel.trim()}
+            onClick={() => void saveDraftAnnotation()}
+          >
+            Save
+          </button>
+        </div>
+      </div>
+    ) : null;
+
+  const dataSaverHint =
+    highLagDetected && !lowBandwidthMode && !dismissedDataSaverHint ? (
+      <div
+        style={{
+          padding: '6px 12px',
+          background: 'var(--bg-level-2)',
+          borderBottom: '1px solid var(--caution-30)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 8,
+          fontSize: 12,
+        }}
+      >
+        <span style={{ color: 'var(--caution-30)' }}>High network delay detected — enable Data saver to keep map and messages responsive</span>
+        <div style={{ display: 'flex', gap: 6 }}>
+          <button
+            type="button"
+            className="btn btn-small"
+            onClick={() => useIncidentStore.getState().setLowBandwidthMode(true)}
+          >
+            Enable Data saver
+          </button>
+          <button type="button" className="btn-ghost" onClick={() => setDismissedDataSaverHint(true)}>
+            Dismiss
+          </button>
+        </div>
+      </div>
+    ) : null;
+
   const commsElement = (
     <CommsPanel
       messages={messages}
@@ -354,6 +449,7 @@ export function IncidentRoomPage() {
       directTarget={directTarget}
       pendingFrameData={pendingFrame}
       onClearPendingFrame={() => setPendingFrame(null)}
+      requestedTab={requestedCommsTab}
       onSendMessage={(input) => useIncidentStore.getState().sendMessage(input)}
       onAckMessage={(msgId) => void useIncidentStore.getState().ackMessage(msgId)}
       onCreateObservation={(input) => useIncidentStore.getState().createObservation(input)}
@@ -482,6 +578,8 @@ export function IncidentRoomPage() {
           compact
         />
 
+        {dataSaverHint}
+
         {!viewerConnected && (
           <div style={{ padding: '4px 12px', background: 'var(--bg-level-2)', borderBottom: '1px solid var(--outline-primary)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <FreshnessPill state="disconnected" detail="Reconnecting" />
@@ -503,6 +601,12 @@ export function IncidentRoomPage() {
           <Suspense fallback={<div className="map-loading">Loading map…</div>}>
             <CesiumMap showIncidentLayers onMapClick={handleMapClick} focusLocation={pendingMapFocus} />
           </Suspense>
+
+          {mobileActiveTab === 'map' && draftCard && (
+            <div style={{ position: 'absolute', left: 12, right: 12, bottom: 12, zIndex: 12 }}>
+              <div style={{ maxWidth: 340, margin: '0 auto' }}>{draftCard}</div>
+            </div>
+          )}
 
           {mobileActiveTab === 'video' && (
             <div className="field-sheet" style={{ padding: 8 }}>
@@ -561,7 +665,10 @@ export function IncidentRoomPage() {
           <button
             type="button"
             className="field-macro-btn"
-            onClick={() => useIncidentStore.getState().setMobileActiveTab('comms')}
+            onClick={() => {
+              setRequestedCommsTab({ tab: 'observations', seq: Date.now() });
+              useIncidentStore.getState().setMobileActiveTab('comms');
+            }}
           >
             <IconCameraCapture size={16} />
             <span>Share photo</span>
@@ -625,6 +732,8 @@ export function IncidentRoomPage() {
         onOpenEndConfirm={() => setShowEndConfirm(true)}
       />
 
+      {dataSaverHint}
+
       {latestUrgentOrder && (
         <FlashOrderBanner
           order={latestUrgentOrder}
@@ -668,58 +777,7 @@ export function IncidentRoomPage() {
                 ))}
               </div>
 
-              {mapTool.mode !== 'select' && mapTool.mode !== 'set_my_position' && mapTool.mode !== 'request_drone' && (
-                <div className="map-draft-card">
-                  <div style={{ fontSize: 12, fontWeight: 600 }}>
-                    {mapTool.draftPoints.length === 0
-                      ? 'Click map to place point'
-                      : `${mapTool.draftPoints.length} point${mapTool.draftPoints.length === 1 ? '' : 's'} placed`}
-                  </div>
-                  <input
-                    type="text"
-                    className="field-input"
-                    placeholder="Label (for example: North boundary)"
-                    value={draftLabel}
-                    onChange={(e) => setDraftLabel(e.target.value)}
-                  />
-                  {(mapTool.mode === 'hazard_zone' || mapTool.mode === 'search_sector') && activeZones.length > 0 && (
-                    <select
-                      className="field-select"
-                      value={mapTool.supersedesId ?? ''}
-                      onChange={(e) => useIncidentStore.getState().setMapToolMode(mapTool.mode, e.target.value || undefined)}
-                    >
-                      <option value="">Create new boundary</option>
-                      {activeZones.map((z) => (
-                        <option key={z.id} value={z.id}>
-                          Update: {z.label} (v{z.version})
-                        </option>
-                      ))}
-                    </select>
-                  )}
-                  {(mapTool.mode === 'hazard_zone' || mapTool.mode === 'search_sector') && (
-                    <select className="field-select" value={draftTeam} onChange={(e) => setDraftTeam(e.target.value as AgencyRole | '')}>
-                      <option value="">No assigned team</option>
-                      <option value="fire">Fire Dept</option>
-                      <option value="hazmat">Hazmat / Utility</option>
-                      <option value="police">Police</option>
-                      <option value="paramedics">Paramedics</option>
-                    </select>
-                  )}
-                  <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
-                    <button type="button" className="btn btn-small" onClick={() => useIncidentStore.getState().setMapToolMode('select')}>
-                      Cancel
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-small"
-                      disabled={mapTool.draftPoints.length < minPoints || !draftLabel.trim()}
-                      onClick={() => void saveDraftAnnotation()}
-                    >
-                      Save
-                    </button>
-                  </div>
-                </div>
-              )}
+              {draftCard}
             </div>
           </div>
 

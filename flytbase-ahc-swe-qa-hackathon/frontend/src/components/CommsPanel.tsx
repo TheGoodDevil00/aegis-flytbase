@@ -28,6 +28,7 @@ export interface CommsPanelProps {
   directTarget?: Participant | null;
   pendingFrameData?: { dataUrl: string; deviceId: string } | null;
   onClearPendingFrame?: () => void;
+  requestedTab?: { tab: 'messages' | 'observations' | 'requests'; seq: number } | null;
   onSendMessage: (input: {
     scope: MessageScope;
     targetRole?: AgencyRole;
@@ -61,6 +62,7 @@ export function CommsPanel({
   directTarget,
   pendingFrameData,
   onClearPendingFrame,
+  requestedTab,
   onSendMessage,
   onAckMessage,
   onCreateObservation,
@@ -86,6 +88,10 @@ export function CommsPanel({
   const canPilot = isOwner || self?.role === 'drone_ops' || self?.role === 'command';
   const droneData = useTelemetryStore((s) => s.data);
   const devices = useTelemetryStore((s) => s.devices);
+
+  useEffect(() => {
+    if (requestedTab) setTab(requestedTab.tab);
+  }, [requestedTab]);
 
   useEffect(() => {
     if (directTarget) {

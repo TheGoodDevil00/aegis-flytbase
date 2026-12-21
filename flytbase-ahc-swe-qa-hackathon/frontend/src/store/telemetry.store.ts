@@ -74,14 +74,16 @@ export interface TelemetryState {
   /** Bumped by panTo(); the map flies to the device when it sees a new seq. */
   panRequest: { deviceId: string; seq: number } | null;
   setDevices: (devices: DeviceInfo[]) => void;
-  select: (deviceId: string) => void;
+  select: (deviceId: string, bugFlags?: Set<BugId>) => void;
   panTo: (deviceId: string) => void;
-  applyPayload: (deviceId: string, attribute: TelemetryAttribute, payload: unknown) => void;
+  applyPayload: (deviceId: string, attribute: TelemetryAttribute, payload: unknown, bugFlags?: Set<BugId>) => void;
   applyWildcardEnvelope: (env: WildcardTelemetryEnvelope, bugFlags?: Set<BugId>) => void;
   pushAlert: (deviceId: string, alert: AlertPayload) => void;
   dismissAlert: (id: string) => void;
   reset: () => void;
 }
+
+const staleClosureHeldIds = new Set<string>();
 
 export const useTelemetryStore = create<TelemetryState>((set, get) => ({
   devices: [],
@@ -110,7 +112,29 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
     });
   },
 
-  select(deviceId) {
+  select(deviceId, bugFlags) {
+    const staleClosureBug = bugFlags?.has('BUG-L2-TELEM-STALE-CLOSURE') ?? false;
+    const prevId = get().selectedDeviceId;
+    if (staleClosureBug && prevId && prevId !== deviceId) {
+      const prevData = get().data[prevId];
+      if (prevData) {
+        staleClosureHeldIds.add(deviceId);
+        set((s) => ({
+          selectedDeviceId: deviceId,
+          data: {
+            ...s.data,
+            [deviceId]: {
+              ...(s.data[deviceId] ?? {}),
+              ...(prevData.global_position ? { global_position: prevData.global_position } : {}),
+              ...(prevData.flight_status ? { flight_status: prevData.flight_status } : {}),
+              ...(prevData.battery ? { battery: prevData.battery } : {}),
+            },
+          },
+        }));
+        return;
+      }
+    }
+    if (!staleClosureBug) staleClosureHeldIds.clear();
     set({ selectedDeviceId: deviceId });
   },
 
@@ -118,17 +142,26 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
     set({ panRequest: { deviceId, seq: (get().panRequest?.seq ?? 0) + 1 } });
   },
 
-  applyPayload(deviceId, attribute, payload) {
+  applyPayload(deviceId, attribute, payload, bugFlags) {
     if (attribute === 'alerts') {
       get().pushAlert(deviceId, payload as AlertPayload);
       return;
     }
+    const staleClosureBug = bugFlags?.has('BUG-L2-TELEM-STALE-CLOSURE') ?? false;
+    if (!staleClosureBug && staleClosureHeldIds.size > 0) staleClosureHeldIds.clear();
+
     const receivedAt = Date.now();
     const sourceTimestamp = extractSourceTimestamp(payload);
     const lagMs = sourceTimestamp !== null ? Math.max(0, receivedAt - sourceTimestamp) : 0;
 
     set((s) => {
-      const next: DeviceData = { ...(s.data[deviceId] ?? {}), [attribute]: payload };
+      const holdBlocked =
+        staleClosureBug &&
+        staleClosureHeldIds.has(deviceId) &&
+        (attribute === 'global_position' || attribute === 'flight_status' || attribute === 'battery');
+      const next: DeviceData = holdBlocked
+        ? (s.data[deviceId] ?? {})
+        : { ...(s.data[deviceId] ?? {}), [attribute]: payload };
       const nextMeta = {
         ...(s.meta[deviceId] ?? {}),
         [attribute]: { receivedAt, sourceTimestamp, lagMs },
@@ -147,7 +180,7 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
           },
         };
       }
-      if (attribute === 'global_position') {
+      if (attribute === 'global_position' && !holdBlocked) {
         const p = (payload as GlobalPositionPayload).position;
         const prev = s.track[deviceId] ?? [];
         const appended = [...prev, [p.longitude, p.latitude, p.elevation] as TrackPoint];
@@ -159,6 +192,8 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
 
   applyWildcardEnvelope(env, bugFlags) {
     const staleClosureBug = bugFlags?.has('BUG-L2-TELEM-STALE-CLOSURE') ?? false;
+    if (!staleClosureBug && staleClosureHeldIds.size > 0) staleClosureHeldIds.clear();
+
     const { deviceId, attribute, payload } = env;
     const receivedAt = Date.now();
     const sourceTimestamp = extractSourceTimestamp(payload);
@@ -202,6 +237,7 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
         (attribute === 'global_position' || attribute === 'battery' || attribute === 'flight_status')
       ) {
         const bleedTarget = s.selectedDeviceId;
+        staleClosureHeldIds.add(bleedTarget);
         const bled: DeviceData = { ...(s.data[bleedTarget] ?? {}), [attribute]: payload };
         nextState.data = { ...s.data, [bleedTarget]: bled };
       }
@@ -214,6 +250,11 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
         get().pushAlert(deviceId, payload as AlertPayload);
       } else {
         set((s) => {
+          const holdBlocked =
+            staleClosureBug &&
+            staleClosureHeldIds.has(deviceId) &&
+            (attribute === 'global_position' || attribute === 'flight_status' || attribute === 'battery');
+          if (holdBlocked) return {};
           const nextData: DeviceData = { ...(s.data[deviceId] ?? {}), [attribute]: payload };
           const patch: Partial<TelemetryState> = {
             data: { ...s.data, [deviceId]: nextData },

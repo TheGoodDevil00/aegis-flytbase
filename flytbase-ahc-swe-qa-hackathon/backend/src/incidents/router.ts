@@ -50,13 +50,21 @@ export function incidentRouter(incidents: IncidentManager, sim: SimClient, bugs:
     }
   };
 
-  const requireIncidentToken = (req: Request, allowedKinds: TokenResolution['kind'][]): TokenResolution => {
+  const requireIncidentToken = (
+    req: Request,
+    allowedKinds: TokenResolution['kind'][],
+    opts: { allowLeft?: boolean } = {},
+  ): TokenResolution => {
     const token = extractBearer(req);
     if (!token) throw new IncidentError(401, 'token_required');
     const resolved = incidents.resolveToken(token);
     if (!resolved) throw new IncidentError(401, 'invalid_token');
     if (resolved.incidentId !== req.params.id) throw new IncidentError(403, 'wrong_incident');
     if (!allowedKinds.includes(resolved.kind)) throw new IncidentError(403, 'forbidden');
+    if (!opts.allowLeft && resolved.participantId) {
+      const p = incidents.getParticipant(resolved.incidentId, resolved.participantId);
+      if (p && p.leftAt !== null) throw new IncidentError(403, 'participant_left');
+    }
     return resolved;
   };
 
@@ -109,7 +117,7 @@ export function incidentRouter(incidents: IncidentManager, sim: SimClient, bugs:
   r.get(
     '/:id/review',
     handle((req, res) => {
-      requireIncidentToken(req, ['review', 'participant', 'owner']);
+      requireIncidentToken(req, ['review', 'participant', 'owner'], { allowLeft: true });
       res.json(incidents.getReviewBundle(req.params.id));
     }),
   );

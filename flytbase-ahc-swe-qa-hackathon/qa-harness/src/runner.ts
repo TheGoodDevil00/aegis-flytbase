@@ -1,14 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
-import { assertDroneFovRendered } from './probes/cesium-probe.js';
-import { runMultiUserProbes } from './probes/multiuser-probe.js';
-import {
-  assertDroneTelemetryBinding,
-  assertDynamicTelemetrySchema,
-  assertTelemetryDelayAndOfflineFreshness,
-} from './probes/telemetry-probe.js';
-import { runVideoProbes } from './probes/video-probe.js';
+import { runMultiUserAndRoomProbes } from './probes/multiuser-probe.js';
 import type { ProbeContext, ProbeViolation, QaReport } from './types.js';
 
 const APP_URL = (process.env.APP_URL ?? 'http://localhost:4010').replace(/\/$/, '');
@@ -107,12 +100,7 @@ async function main(): Promise<void> {
   });
 
   try {
-    const { ownerPage } = await runMultiUserProbes(browser, ctx);
-    await assertDroneTelemetryBinding(ownerPage, ctx);
-    await assertDroneFovRendered(ownerPage, ctx, 'drone-1');
-    await assertDynamicTelemetrySchema(ownerPage, ctx);
-    await runVideoProbes(ownerPage, ctx);
-    await assertTelemetryDelayAndOfflineFreshness(ownerPage, ctx);
+    await runMultiUserAndRoomProbes(browser, ctx);
   } catch (err) {
     ctx.recordCheck(false, {
       invariantId: 'INV-RUNNER-FATAL',
