@@ -39,6 +39,7 @@
   <span id="sim" class="pill" data-testid="dash-sim">sim: ?</span>
   <span id="video" class="pill" data-testid="dash-video">video: ?</span>
   <span id="faults" class="row" data-testid="dash-faults"></span>
+  <span id="bugs-header" class="row" data-testid="dash-bugs-header"></span>
   <span style="margin-left:auto"><a id="app-link" href="http://localhost:4010" target="_blank" rel="noopener">Open cockpit ↗</a></span>
 </header>
 <main>
@@ -104,6 +105,29 @@
     <div class="row" style="margin-top:8px">
       <button id="f-clear" class="danger" data-testid="dash-fault-clear">Clear all faults</button>
     </div>
+  </details>
+
+  <details class="section" data-testid="dash-custom-telemetry">
+    <summary>Custom Telemetry — test schema-agnostic fields (FR-3.3)</summary>
+    <div class="row">
+      <label>Drone <select id="ct-dev"></select></label>
+      <label>Attribute <input id="ct-attr" value="gas_sensor" style="width:150px" /></label>
+      <label>JSON fields <input id="ct-fields" value='{"h2s_ppm":14.2,"plume_alert":true}' style="width:300px;font-family:ui-monospace,monospace" /></label>
+      <button id="ct-inject" class="primary" data-testid="dash-ct-inject">Inject fields</button>
+      <button id="ct-clear" data-testid="dash-ct-clear">Clear custom fields</button>
+    </div>
+  </details>
+
+  <details class="section" data-testid="dash-bugs">
+    <summary>Product Bug Injection — Part 2 QA Verification</summary>
+    <div class="row" style="margin-bottom:10px">
+      <span style="color:var(--muted);font-size:12px">Toggle realistic defects to verify blind catching in qa-harness. Never visible in the responder cockpit.</span>
+      <button id="bugs-clear" class="danger" style="margin-left:auto" data-testid="dash-bugs-clear">Clear all bugs</button>
+    </div>
+    <table>
+      <thead><tr><th>Level</th><th>ID</th><th>Category</th><th>Bug</th><th>State</th></tr></thead>
+      <tbody id="bugs-list"></tbody>
+    </table>
   </details>
 
   <section>
@@ -224,12 +248,59 @@
   }
   function renderVideoDevices() {
     const sel = $('f-video-dev'); const cur = sel.value;
-    sel.innerHTML = '<option value="">all</option>' + state.devices.filter((d) => d.type === 'drone').map((d) => `<option value="${d.id}">${d.name}</option>`).join('');
+    const drones = state.devices.filter((d) => d.type === 'drone');
+    sel.innerHTML = '<option value="">all</option>' + drones.map((d) => `<option value="${d.id}">${d.name}</option>`).join('');
     sel.value = cur;
+    const ctSel = $('ct-dev'); const ctCur = ctSel.value;
+    ctSel.innerHTML = drones.map((d) => `<option value="${d.id}">${d.name}</option>`).join('');
+    if (ctCur && drones.some((d) => d.id === ctCur)) ctSel.value = ctCur;
   }
+
+  $('ct-inject').onclick = () => {
+    let fields;
+    try { fields = JSON.parse($('ct-fields').value || '{}'); } catch (e) { log('custom telemetry: invalid JSON'); return; }
+    const deviceId = $('ct-dev').value || 'drone-1';
+    const attribute = $('ct-attr').value.trim();
+    if (!attribute) { log('custom telemetry: attribute required'); return; }
+    act(`inject ${deviceId}/${attribute}`, 'POST', '/api/control/custom-telemetry', { deviceId, attribute, fields });
+  };
+  $('ct-clear').onclick = () => {
+    const deviceId = $('ct-dev').value || '';
+    const qs = deviceId ? `?deviceId=${encodeURIComponent(deviceId)}` : '';
+    act(`clear custom telemetry ${deviceId || 'all'}`, 'DELETE', `/api/control/custom-telemetry${qs}`);
+  };
+
+  function renderBugs(data) {
+    const active = new Set((data && data.active) || []);
+    const catalog = (data && data.catalog) || [];
+    $('bugs-header').innerHTML = Array.from(active).map((id) => `<span class="pill warn" data-testid="dash-bug-active-${id}">${id}</span>`).join('');
+    if (catalog.length === 0) return;
+    $('bugs-list').innerHTML = catalog.map((b) => {
+      const on = active.has(b.id);
+      const lvlCls = b.level === 3 ? 'bad' : b.level === 2 ? 'warn' : '';
+      return `<tr>
+        <td><span class="pill ${lvlCls}">L${b.level}</span></td>
+        <td style="font-family:ui-monospace,monospace;font-size:12px">${b.id}</td>
+        <td style="font-size:12px;color:var(--muted)">${b.category}</td>
+        <td><b>${b.title}</b><br><span style="font-size:12px;color:var(--muted)">${b.description}</span></td>
+        <td><button data-bug-id="${b.id}" data-bug-next="${on ? 'false' : 'true'}" class="${on ? 'danger' : ''}" data-testid="dash-bug-toggle-${b.id}">${on ? 'Disable' : 'Enable'}</button></td>
+      </tr>`;
+    }).join('');
+  }
+
+  $('bugs-list').addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-bug-id]');
+    if (!b) return;
+    const id = b.dataset.bugId;
+    const enabled = b.dataset.bugNext === 'true';
+    act(`bug ${id} ${enabled ? 'enable' : 'disable'}`, 'POST', '/api/dev/bugs', { id, enabled }).then(() => pollBugs());
+  });
+  $('bugs-clear').onclick = () => act('clear all bugs', 'DELETE', '/api/dev/bugs').then(() => pollBugs());
+  const pollBugs = () => call('GET', '/api/dev/bugs').then(renderBugs).catch(() => {});
 
   const poll = async () => {
     try { renderFaults(await call('GET', '/api/control/fault')); } catch (e) { /* backend down; header pills say so */ }
+    await pollBugs();
     try {
       const h = await call('GET', '/api/health');
       setPill('sim', `sim: ${h.simulator}`, h.simulator === 'connected' ? 'ok' : 'bad');
