@@ -60,7 +60,7 @@ export function VideoTile({ onCaptureFrame }: VideoTileProps = {}) {
     return playWhep(activeStreamUrl, el, setState);
   }, [enabled, activeStreamUrl]);
 
-  const health = useVideoHealth(videoRef, enabled, state, viewerConnected, frozenLooksLiveBug);
+  const health = useVideoHealth(videoRef, enabled, state, viewerConnected, frozenLooksLiveBug, activeStreamUrl);
   const legacyLabel = !enabled ? 'off' : health.freshness === 'live' ? 'live' : health.freshness === 'disconnected' ? 'reconnecting' : health.freshness;
 
   const capture = () => {
