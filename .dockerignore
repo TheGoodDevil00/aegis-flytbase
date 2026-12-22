@@ -1,0 +1,7 @@
+**/node_modules
+**/dist
+.git
+tmp
+qa-harness
+e2e-examples
+docs

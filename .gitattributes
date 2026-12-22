@@ -1,0 +1,11 @@
+# Keep LF everywhere so shell scripts and configs work inside Linux containers
+# even when cloned on Windows.
+* text=auto eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.sh text eol=lf
+*.mp4 binary
+*.glb binary
+*.png binary
+*.jpg binary
+*.svg text eol=lf
