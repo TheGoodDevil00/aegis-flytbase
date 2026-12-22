@@ -199,6 +199,16 @@ function pinIconUri(color: string): HTMLCanvasElement | string {
   return uri;
 }
 
+function setBillboardImageIfChanged(
+  billboard: Cesium.BillboardGraphics,
+  nextImage: HTMLCanvasElement | string,
+): void {
+  const current = billboard.image?.getValue(Cesium.JulianDate.now());
+  if (current !== nextImage) {
+    billboard.image = new Cesium.ConstantProperty(nextImage);
+  }
+}
+
 function dockIcon(online: boolean, selected: boolean): string {
   if (online) return selected ? DOCK_ICON.onlineSelected : DOCK_ICON.onlineUnselected;
   return selected ? DOCK_ICON.offlineSelected : DOCK_ICON.offlineUnselected;
@@ -504,7 +514,7 @@ function syncEntities(
             disableDepthTestDistance: Number.POSITIVE_INFINITY,
           });
         }
-        entity.billboard!.image = new Cesium.ConstantProperty(dockIcon(online, dockSelected));
+        setBillboardImageIfChanged(entity.billboard!, dockIcon(online, dockSelected));
         if (!flownHome.current) {
           flownHome.current = true;
           viewer.camera.flyTo({
@@ -564,7 +574,10 @@ function syncEntities(
           disableDepthTestDistance: Number.POSITIVE_INFINITY,
         });
       }
-      entity.model!.uri = new Cesium.ConstantProperty(selected ? DRONE_MODEL.selected : DRONE_MODEL.unselected);
+      const nextModelUri = selected ? DRONE_MODEL.selected : DRONE_MODEL.unselected;
+      if (entity.model!.uri?.getValue(Cesium.JulianDate.now()) !== nextModelUri) {
+        entity.model!.uri = new Cesium.ConstantProperty(nextModelUri);
+      }
       entity.model!.color = new Cesium.ConstantProperty(
         isDegraded ? Cesium.Color.GRAY.withAlpha(0.65) : Cesium.Color.WHITE,
       );
@@ -650,7 +663,7 @@ function syncIncidentEntities(
         disableDepthTestDistance: Number.POSITIVE_INFINITY,
       });
     }
-    entity.billboard.image = new Cesium.ConstantProperty(participantIconUri(p.role, !connected, p.stationaryAlert));
+    setBillboardImageIfChanged(entity.billboard, participantIconUri(p.role, !connected, p.stationaryAlert));
     entity.label!.text = new Cesium.ConstantProperty(`${p.name} · ${AGENCY_LABELS[p.role]}`);
   }
 
@@ -689,7 +702,7 @@ function syncIncidentEntities(
           disableDepthTestDistance: Number.POSITIVE_INFINITY,
         });
       }
-      entity.billboard.image = new Cesium.ConstantProperty(pinIconUri(color));
+      setBillboardImageIfChanged(entity.billboard, pinIconUri(color));
       entity.label!.text = new Cesium.ConstantProperty(`${ann.label}${versionSuffix}`);
     } else if (ann.geometry.type === 'LineString' && ann.geometry.coordinates.length >= 2) {
       const pts = ann.geometry.coordinates.map(mapCoord);
