@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -52,3 +53,92 @@ jobs:
 
       - name: Validate Docker Compose configuration
         run: docker compose config -q
+
+  e2e:
+    name: Docker Compose + Blind Verify + 8-Bug Matrix
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: flytbase-ahc-swe-qa-hackathon
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: flytbase-ahc-swe-qa-hackathon/qa-harness/package-lock.json
+
+      - name: Install qa-harness and Chromium with system deps
+        working-directory: flytbase-ahc-swe-qa-hackathon/qa-harness
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+          npm run typecheck
+
+      - name: Boot Docker Compose stack
+        run: docker compose up --build -d
+
+      - name: Wait for backend, simulator, video, and frontend health
+        run: |
+          echo "Waiting for backend (/api/health -> simulator=connected, video=up) and frontend (:4010)..."
+          for i in $(seq 1 60); do
+            health=$(curl -sf http://localhost:4000/api/health || true)
+            fe=$(curl -sf -o /dev/null -w "%{http_code}" http://localhost:4010 || true)
+            echo "[$i/60] health=${health:-unreachable} frontend=${fe:-down}"
+            if echo "$health" | grep -q '"simulator":"connected"' && echo "$health" | grep -q '"video":"up"' && [ "$fe" = "200" ]; then
+              echo "All services healthy!"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "Timed out waiting for services"
+          docker compose ps
+          docker compose logs --tail=120
+          exit 1
+
+      - name: Run blind baseline verification (npm run verify)
+        working-directory: flytbase-ahc-swe-qa-hackathon/qa-harness
+        env:
+          APP_URL: http://localhost:4010
+          API_URL: http://localhost:4000
+        run: |
+          npm run bug -- clear
+          npm run verify
+
+      - name: Run full 8-bug blind mutation-catch matrix (npm run matrix)
+        working-directory: flytbase-ahc-swe-qa-hackathon/qa-harness
+        env:
+          APP_URL: http://localhost:4010
+          API_URL: http://localhost:4000
+        run: npm run matrix
+
+      - name: Print matrix and report summaries
+        if: always()
+        working-directory: flytbase-ahc-swe-qa-hackathon/qa-harness
+        run: |
+          echo "=== BASELINE REPORT ==="
+          cat reports/latest/report.md 2>/dev/null || echo "(missing)"
+          echo "=== MATRIX SUMMARY ==="
+          cat reports/matrix-summary.md 2>/dev/null || echo "(missing)"
+
+      - name: Dump Docker Compose logs on failure
+        if: failure()
+        run: |
+          docker compose ps
+          docker compose logs --tail=200
+
+      - name: Upload QA reports and screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-harness-reports
+          path: flytbase-ahc-swe-qa-hackathon/qa-harness/reports/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Tear down Docker Compose stack
+        if: always()
+        run: docker compose down -v
