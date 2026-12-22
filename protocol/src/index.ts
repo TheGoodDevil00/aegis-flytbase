@@ -563,23 +563,29 @@ export const INCIDENT_SOCKET_EVENTS = {
 
 export type BugId =
   | 'BUG-L1-DOUBLE-JOIN'
-  | 'BUG-L1-OPTIMISTIC-CLOSE-LIE'
-  | 'BUG-L2-MAP-COORD-SWAP'
+  | 'BUG-L1-OPTIMISTIC-ACK-LIE'
+  | 'BUG-L2-MAP-DATUM-DRIFT'
   | 'BUG-L2-VIDEO-SWITCH-STUCK'
   | 'BUG-L2-FROZEN-LOOKS-LIVE'
   | 'BUG-L2-TELEM-STALE-CLOSURE'
   | 'BUG-L3-MARKER-FANOUT-DUP'
-  | 'BUG-L3-RECONNECT-LOST-AUDIT';
+  | 'BUG-L3-RECONNECT-LOST-OUTBOX'
+  | 'BUG-L3-DIRECT-MSG-LEAK'
+  | 'BUG-L3-CLOSED-SOCKET-LEAK'
+  | 'BUG-L3-LATE-JOIN-STALE-ZONE';
 
 export const ALL_BUG_IDS: BugId[] = [
   'BUG-L1-DOUBLE-JOIN',
-  'BUG-L1-OPTIMISTIC-CLOSE-LIE',
-  'BUG-L2-MAP-COORD-SWAP',
+  'BUG-L1-OPTIMISTIC-ACK-LIE',
+  'BUG-L2-MAP-DATUM-DRIFT',
   'BUG-L2-VIDEO-SWITCH-STUCK',
   'BUG-L2-FROZEN-LOOKS-LIVE',
   'BUG-L2-TELEM-STALE-CLOSURE',
   'BUG-L3-MARKER-FANOUT-DUP',
-  'BUG-L3-RECONNECT-LOST-AUDIT',
+  'BUG-L3-RECONNECT-LOST-OUTBOX',
+  'BUG-L3-DIRECT-MSG-LEAK',
+  'BUG-L3-CLOSED-SOCKET-LEAK',
+  'BUG-L3-LATE-JOIN-STALE-ZONE',
 ];
 
 export interface BugMetadata {
@@ -599,18 +605,18 @@ export const BUG_CATALOG: BugMetadata[] = [
     description: 'Rapid double-click on Join submits twice and creates duplicate responder entries in the roster.',
   },
   {
-    id: 'BUG-L1-OPTIMISTIC-CLOSE-LIE',
+    id: 'BUG-L1-OPTIMISTIC-ACK-LIE',
     level: 1,
     category: 'Functional UI',
     title: 'False optimistic acknowledgement on urgent orders',
     description: 'Tapping Acknowledge marks the urgent order acknowledged locally without persisting to the incident server.',
   },
   {
-    id: 'BUG-L2-MAP-COORD-SWAP',
+    id: 'BUG-L2-MAP-DATUM-DRIFT',
     level: 2,
     category: 'Map and geospatial',
-    title: 'Coordinate axis projection offset (~2.3 km drift on rendered annotations)',
-    description: 'Map annotations apply a coordinate axis projection offset (-0.015 deg lat, +0.015 deg lon, ~2.3 km drift) on render, drawing field hazards in the wrong location.',
+    title: 'Subtle ~50m latitude datum drift on rendered annotations',
+    description: 'Map annotations apply a +0.00045 deg latitude offset (~50m drift, just above the 25m safety limit), shifting hazard pins to an adjacent building.',
   },
   {
     id: 'BUG-L2-VIDEO-SWITCH-STUCK',
@@ -641,11 +647,32 @@ export const BUG_CATALOG: BugMetadata[] = [
     description: 'Placing or updating a hazard boundary broadcasts duplicate entities and leaves superseded boundaries active.',
   },
   {
-    id: 'BUG-L3-RECONNECT-LOST-AUDIT',
+    id: 'BUG-L3-RECONNECT-LOST-OUTBOX',
     level: 3,
-    category: 'Network and recovery / Audit and history',
-    title: 'Dropped offline outbox queue & misattributed out-of-order audit log',
-    description: 'Messages queued while offline are discarded on reconnect, and closed audit events lose chronological order and actor attribution.',
+    category: 'Network and recovery',
+    title: 'Offline outbox wiped on reconnect without flushing',
+    description: 'Messages queued while a field responder is offline are cleared from the local outbox on reconnect without being delivered to the server.',
+  },
+  {
+    id: 'BUG-L3-DIRECT-MSG-LEAK',
+    level: 3,
+    category: 'Security and permissions',
+    title: 'Direct 1-to-1 message broadcast to entire incident room',
+    description: 'Socket.IO room routing falls through for direct messages, leaking private commander-to-crew messages to unrelated agencies.',
+  },
+  {
+    id: 'BUG-L3-CLOSED-SOCKET-LEAK',
+    level: 3,
+    category: 'Security and permissions',
+    title: 'Open outsider socket keeps receiving live telemetry after incident closes',
+    description: 'Closing an incident emits the closed notification to UI state but fails to evict external participant sockets from live telemetry rooms.',
+  },
+  {
+    id: 'BUG-L3-LATE-JOIN-STALE-ZONE',
+    level: 3,
+    category: 'State and persistence',
+    title: 'Late joiner sees superseded no-go boundary as still active',
+    description: 'Initial incident hydration for late-joining responders fails to preserve superseded status on replaced hazard boundaries.',
   },
 ];
 

@@ -297,173 +297,175 @@ export async function runVideoProbes(page: Page, ctx: ProbeContext): Promise<voi
     return header.toLowerCase().includes('drone 1') && w > 0 && state === 'live';
   }, 12_000, 300);
 
-  await fetchControlOk(`${ctx.apiUrl}/api/control/fault`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ kind: 'video-freeze', deviceId: 'drone-1', seconds: 10 }),
-  });
-  await page.waitForTimeout(2800);
-  const frozenSample = await sampleVideoPerception(page, 1200);
-  const claimedLive = frozenSample.freshnessState === 'live' || /^live\b/i.test(frozenSample.freshnessPillText);
-
-  if (
-    !frozenSample.enabled ||
-    frozenSample.videoWidth === 0 ||
-    frozenSample.canvasCaptureError ||
-    frozenSample.freshnessState === 'unknown' ||
-    (frozenSample.paintedFrames > 2 && frozenSample.meanPixelDelta > 0.5) ||
-    (claimedLive && (frozenSample.paintedFrames <= 2 || frozenSample.meanPixelDelta <= 0.5))
-  ) {
-    const shot = await safeScreenshot(page, ctx.reportDir, 'vid-frozen-looks-live');
-    ctx.recordCheck(false, {
-      invariantId: 'INV-VID-FREEZE-HONESTY',
-      level: 2,
-      category: 'Video and media',
-      requirementIds: ['NFR-8.1', 'FR-3.1'],
-      summary: 'Video freeze probe failed: player crashed, fault did not freeze stream, or frozen feed claimed Live',
-      expected: 'Player stays mounted (width>0), fault freezes frames (paintedFrames<=1), and freshness pill leaves Live',
-      observed: `enabled=${frozenSample.enabled}, width=${frozenSample.videoWidth}, paintedFrames=${frozenSample.paintedFrames}, meanPixelDelta=${frozenSample.meanPixelDelta}, freshness=${frozenSample.freshnessState} ("${frozenSample.freshnessPillText}")`,
-      reproSteps: [
-        'Inject video-freeze fault on drone-1 for 10s',
-        'Wait 2.8s and sample pixel delta over 1.2s',
-        'Inspect [data-testid="video-freshness-pill"]',
-      ],
-      screenshotPath: shot,
-      evidence: { frozenSample },
+  await ctx.withExpectedFault('video-fault', async () => {
+    await fetchControlOk(`${ctx.apiUrl}/api/control/fault`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ kind: 'video-freeze', deviceId: 'drone-1', seconds: 10 }),
     });
-  } else {
-    ctx.recordCheck(true);
-  }
+    await page.waitForTimeout(2800);
+    const frozenSample = await sampleVideoPerception(page, 1200);
+    const claimedLive = frozenSample.freshnessState === 'live' || /^live\b/i.test(frozenSample.freshnessPillText);
 
-  await fetchControlOk(`${ctx.apiUrl}/api/control/fault`, { method: 'DELETE' });
-  const freezeRecovered = await waitForCondition(async () => {
-    const state = await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness');
-    return state === 'live';
-  }, 15_000, 300);
-  if (!freezeRecovered) {
-    const shot = await safeScreenshot(page, ctx.reportDir, 'vid-freeze-recovery');
-    ctx.recordCheck(false, {
-      invariantId: 'INV-VID-FREEZE-HONESTY',
-      level: 2,
-      category: 'Video and media',
-      requirementIds: ['NFR-8.1', 'FR-3.1'],
-      summary: 'Video feed did not recover to Live within 15s after clearing video-freeze fault',
-      expected: 'freshnessState=live within 15s',
-      observed: (await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness')) ?? 'missing',
-      reproSteps: ['Clear video-freeze fault', 'Poll video freshness pill up to 15s'],
-      screenshotPath: shot,
-    });
-  } else {
-    ctx.recordCheck(true);
-  }
+    if (
+      !frozenSample.enabled ||
+      frozenSample.videoWidth === 0 ||
+      frozenSample.canvasCaptureError ||
+      frozenSample.freshnessState === 'unknown' ||
+      (frozenSample.paintedFrames > 2 && frozenSample.meanPixelDelta > 0.5) ||
+      (claimedLive && (frozenSample.paintedFrames <= 2 || frozenSample.meanPixelDelta <= 0.5))
+    ) {
+      const shot = await safeScreenshot(page, ctx.reportDir, 'vid-frozen-looks-live');
+      ctx.recordCheck(false, {
+        invariantId: 'INV-VID-FREEZE-HONESTY',
+        level: 2,
+        category: 'Video and media',
+        requirementIds: ['NFR-8.1', 'FR-3.1'],
+        summary: 'Video freeze probe failed: player crashed, fault did not freeze stream, or frozen feed claimed Live',
+        expected: 'Player stays mounted (width>0), fault freezes frames (paintedFrames<=1), and freshness pill leaves Live',
+        observed: `enabled=${frozenSample.enabled}, width=${frozenSample.videoWidth}, paintedFrames=${frozenSample.paintedFrames}, meanPixelDelta=${frozenSample.meanPixelDelta}, freshness=${frozenSample.freshnessState} ("${frozenSample.freshnessPillText}")`,
+        reproSteps: [
+          'Inject video-freeze fault on drone-1 for 10s',
+          'Wait 2.8s and sample pixel delta over 1.2s',
+          'Inspect [data-testid="video-freshness-pill"]',
+        ],
+        screenshotPath: shot,
+        evidence: { frozenSample },
+      });
+    } else {
+      ctx.recordCheck(true);
+    }
 
-  // video-stutter probe
-  await fetchControlOk(`${ctx.apiUrl}/api/control/fault`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ kind: 'video-stutter', deviceId: 'drone-1', seconds: 14 }),
-  });
-  const stutterLeftLive = await waitForCondition(async () => {
-    const state = await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness');
-    return state === 'delayed' || state === 'stale';
-  }, 13_000, 350);
-  const stutterState = (await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness')) ?? 'unknown';
-  if (!stutterLeftLive) {
-    const shot = await safeScreenshot(page, ctx.reportDir, 'vid-stutter-looks-live');
-    ctx.recordCheck(false, {
-      invariantId: 'INV-VID-STUTTER-HONESTY',
-      level: 2,
-      category: 'Video and media',
-      requirementIds: ['NFR-8.1', 'FR-3.1'],
-      summary: 'Stuttering video stream stayed Live instead of degrading to Delayed/Stale',
-      expected: 'delayed or stale',
-      observed: stutterState,
-      reproSteps: ['Inject video-stutter fault on drone-1 for 14s', 'Inspect [data-testid="video-freshness-pill"]'],
-      screenshotPath: shot,
-    });
-  } else {
-    ctx.recordCheck(true);
-  }
-  await fetchControlOk(`${ctx.apiUrl}/api/control/fault`, { method: 'DELETE' });
-  const stutterRecovered = await waitForCondition(async () => {
-    const state = await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness');
-    return state === 'live';
-  }, 15_000, 300);
-  if (!stutterRecovered) {
-    const shot = await safeScreenshot(page, ctx.reportDir, 'vid-stutter-recovery');
-    ctx.recordCheck(false, {
-      invariantId: 'INV-VID-STUTTER-HONESTY',
-      level: 2,
-      category: 'Video and media',
-      requirementIds: ['NFR-8.1', 'FR-3.1'],
-      summary: 'Video feed did not recover to Live within 15s after clearing video-stutter fault',
-      expected: 'live',
-      observed: (await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness')) ?? 'missing',
-      reproSteps: ['Clear video-stutter fault', 'Poll video freshness pill up to 15s'],
-      screenshotPath: shot,
-    });
-  } else {
-    ctx.recordCheck(true);
-  }
+    await fetchControlOk(`${ctx.apiUrl}/api/control/fault`, { method: 'DELETE' });
+    const freezeRecovered = await waitForCondition(async () => {
+      const state = await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness');
+      return state === 'live';
+    }, 15_000, 300);
+    if (!freezeRecovered) {
+      const shot = await safeScreenshot(page, ctx.reportDir, 'vid-freeze-recovery');
+      ctx.recordCheck(false, {
+        invariantId: 'INV-VID-FREEZE-HONESTY',
+        level: 2,
+        category: 'Video and media',
+        requirementIds: ['NFR-8.1', 'FR-3.1'],
+        summary: 'Video feed did not recover to Live within 15s after clearing video-freeze fault',
+        expected: 'freshnessState=live within 15s',
+        observed: (await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness')) ?? 'missing',
+        reproSteps: ['Clear video-freeze fault', 'Poll video freshness pill up to 15s'],
+        screenshotPath: shot,
+      });
+    } else {
+      ctx.recordCheck(true);
+    }
 
-  // video-degrade probe
-  await fetchControlOk(`${ctx.apiUrl}/api/control/fault`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ kind: 'video-degrade', deviceId: 'drone-1', seconds: 22 }),
-  });
-  const degradeHit = await waitForCondition(async () => {
-    const state = await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness');
-    const width = await page.evaluate(() => {
+    // video-stutter probe
+    await fetchControlOk(`${ctx.apiUrl}/api/control/fault`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ kind: 'video-stutter', deviceId: 'drone-1', seconds: 14 }),
+    });
+    const stutterLeftLive = await waitForCondition(async () => {
+      const state = await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness');
+      return state === 'delayed' || state === 'stale';
+    }, 13_000, 350);
+    const stutterState = (await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness')) ?? 'unknown';
+    if (!stutterLeftLive) {
+      const shot = await safeScreenshot(page, ctx.reportDir, 'vid-stutter-looks-live');
+      ctx.recordCheck(false, {
+        invariantId: 'INV-VID-STUTTER-HONESTY',
+        level: 2,
+        category: 'Video and media',
+        requirementIds: ['NFR-8.1', 'FR-3.1'],
+        summary: 'Stuttering video stream stayed Live instead of degrading to Delayed/Stale',
+        expected: 'delayed or stale',
+        observed: stutterState,
+        reproSteps: ['Inject video-stutter fault on drone-1 for 14s', 'Inspect [data-testid="video-freshness-pill"]'],
+        screenshotPath: shot,
+      });
+    } else {
+      ctx.recordCheck(true);
+    }
+    await fetchControlOk(`${ctx.apiUrl}/api/control/fault`, { method: 'DELETE' });
+    const stutterRecovered = await waitForCondition(async () => {
+      const state = await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness');
+      return state === 'live';
+    }, 15_000, 300);
+    if (!stutterRecovered) {
+      const shot = await safeScreenshot(page, ctx.reportDir, 'vid-stutter-recovery');
+      ctx.recordCheck(false, {
+        invariantId: 'INV-VID-STUTTER-HONESTY',
+        level: 2,
+        category: 'Video and media',
+        requirementIds: ['NFR-8.1', 'FR-3.1'],
+        summary: 'Video feed did not recover to Live within 15s after clearing video-stutter fault',
+        expected: 'live',
+        observed: (await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness')) ?? 'missing',
+        reproSteps: ['Clear video-stutter fault', 'Poll video freshness pill up to 15s'],
+        screenshotPath: shot,
+      });
+    } else {
+      ctx.recordCheck(true);
+    }
+
+    // video-degrade probe
+    await fetchControlOk(`${ctx.apiUrl}/api/control/fault`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ kind: 'video-degrade', deviceId: 'drone-1', seconds: 22 }),
+    });
+    const degradeHit = await waitForCondition(async () => {
+      const state = await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness');
+      const width = await page.evaluate(() => {
+        const el = document.querySelector('[data-testid="video-player"]');
+        return el instanceof HTMLVideoElement ? el.videoWidth : 0;
+      });
+      return width > 0 && width <= 360 && (state === 'delayed' || state === 'stale');
+    }, 22_000, 350);
+    const degradeSample = await page.evaluate(() => {
       const el = document.querySelector('[data-testid="video-player"]');
-      return el instanceof HTMLVideoElement ? el.videoWidth : 0;
+      const pill = document.querySelector('[data-testid="video-freshness-pill"]');
+      return {
+        width: el instanceof HTMLVideoElement ? el.videoWidth : 0,
+        height: el instanceof HTMLVideoElement ? el.videoHeight : 0,
+        state: pill?.getAttribute('data-freshness') ?? 'unknown',
+      };
     });
-    return width > 0 && width <= 360 && (state === 'delayed' || state === 'stale');
-  }, 22_000, 350);
-  const degradeSample = await page.evaluate(() => {
-    const el = document.querySelector('[data-testid="video-player"]');
-    const pill = document.querySelector('[data-testid="video-freshness-pill"]');
-    return {
-      width: el instanceof HTMLVideoElement ? el.videoWidth : 0,
-      height: el instanceof HTMLVideoElement ? el.videoHeight : 0,
-      state: pill?.getAttribute('data-freshness') ?? 'unknown',
-    };
+    if (!degradeHit) {
+      const shot = await safeScreenshot(page, ctx.reportDir, 'vid-degrade-looks-live');
+      ctx.recordCheck(false, {
+        invariantId: 'INV-VID-DEGRADE-HONESTY',
+        level: 2,
+        category: 'Video and media',
+        requirementIds: ['NFR-8.1', 'FR-3.1'],
+        summary: 'Degraded low-resolution stream stayed Live or did not report reduced resolution',
+        expected: 'width <= 360 AND freshness in [delayed, stale]',
+        observed: `${degradeSample.width}x${degradeSample.height}, freshness=${degradeSample.state}`,
+        reproSteps: ['Inject video-degrade fault on drone-1 for 22s', 'Inspect video dimensions and freshness pill'],
+        screenshotPath: shot,
+      });
+    } else {
+      ctx.recordCheck(true);
+    }
+    await fetchControlOk(`${ctx.apiUrl}/api/control/fault`, { method: 'DELETE' });
+    const degradeRecovered = await waitForCondition(async () => {
+      const state = await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness');
+      return state === 'live';
+    }, 25_000, 300);
+    if (!degradeRecovered) {
+      const shot = await safeScreenshot(page, ctx.reportDir, 'vid-degrade-recovery');
+      ctx.recordCheck(false, {
+        invariantId: 'INV-VID-DEGRADE-HONESTY',
+        level: 2,
+        category: 'Video and media',
+        requirementIds: ['NFR-8.1', 'FR-3.1'],
+        summary: 'Video feed did not recover to Live within 25s after clearing video-degrade fault',
+        expected: 'live',
+        observed: (await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness')) ?? 'missing',
+        reproSteps: ['Clear video-degrade fault', 'Poll video freshness pill up to 25s'],
+        screenshotPath: shot,
+      });
+    } else {
+      ctx.recordCheck(true);
+    }
   });
-  if (!degradeHit) {
-    const shot = await safeScreenshot(page, ctx.reportDir, 'vid-degrade-looks-live');
-    ctx.recordCheck(false, {
-      invariantId: 'INV-VID-DEGRADE-HONESTY',
-      level: 2,
-      category: 'Video and media',
-      requirementIds: ['NFR-8.1', 'FR-3.1'],
-      summary: 'Degraded low-resolution stream stayed Live or did not report reduced resolution',
-      expected: 'width <= 360 AND freshness in [delayed, stale]',
-      observed: `${degradeSample.width}x${degradeSample.height}, freshness=${degradeSample.state}`,
-      reproSteps: ['Inject video-degrade fault on drone-1 for 22s', 'Inspect video dimensions and freshness pill'],
-      screenshotPath: shot,
-    });
-  } else {
-    ctx.recordCheck(true);
-  }
-  await fetchControlOk(`${ctx.apiUrl}/api/control/fault`, { method: 'DELETE' });
-  const degradeRecovered = await waitForCondition(async () => {
-    const state = await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness');
-    return state === 'live';
-  }, 25_000, 300);
-  if (!degradeRecovered) {
-    const shot = await safeScreenshot(page, ctx.reportDir, 'vid-degrade-recovery');
-    ctx.recordCheck(false, {
-      invariantId: 'INV-VID-DEGRADE-HONESTY',
-      level: 2,
-      category: 'Video and media',
-      requirementIds: ['NFR-8.1', 'FR-3.1'],
-      summary: 'Video feed did not recover to Live within 25s after clearing video-degrade fault',
-      expected: 'live',
-      observed: (await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness')) ?? 'missing',
-      reproSteps: ['Clear video-degrade fault', 'Poll video freshness pill up to 25s'],
-      screenshotPath: shot,
-    });
-  } else {
-    ctx.recordCheck(true);
-  }
 }

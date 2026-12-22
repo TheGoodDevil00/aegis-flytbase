@@ -142,7 +142,7 @@ aegis-flytbase/
 ├── simulator/      Drone and dock state machines. Publishes telemetry to the backend.
 ├── video/          MediaMTX. Streams one of four bundled clips per drone over WebRTC (WHEP) on :8889.
 ├── protocol/       TypeScript types shared by all of the above: topics, payloads, commands, incident & freshness contracts.
-├── qa-harness/     Blind neurosymbolic Playwright E2E verifier & 9-scenario mutation matrix.
+├── qa-harness/     Blind Playwright E2E verifier, 12-scenario catch matrix, explorer, stability & soak runners.
 ├── docs/reference.md  Control API, faults, socket protocol, where to add things.
 ├── docker-compose.yml
 └── .env.example    Every setting, with its default.

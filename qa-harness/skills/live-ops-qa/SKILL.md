@@ -5,31 +5,28 @@ description: Blind E2E QA methodology for real-time WebGL (CesiumJS), WebRTC (WH
 
 # Live-Ops Blind QA Skill
 
-Use this skill when verifying live operational dashboards where DOM selector checks alone miss frozen video frames, misprojected WebGL coordinates, stale closures, or multi-actor race conditions.
+Use this skill when verifying live operational dashboards where DOM selector checks alone miss frozen video frames, misprojected WebGL coordinates, stale closures, security leaks, or multi-actor race conditions.
 
 ## Core Methodology
 
 1. **Strict Blindness**
    - `qa-harness/src/runner.ts` and `qa-harness/src/probes/*` never call `/api/dev/bugs`, never read `x-aegis-runtime-flags`, and never read `sessionStorage` to steal tokens.
-   - Only external orchestrators (`npm run matrix` and `npm run bug`) toggle `/api/dev/bugs`.
+   - Only external orchestrators (`npm run matrix`, `npm run bug`, `npm run stability`) toggle `/api/dev/bugs`.
 
-2. **Four Perceptual & Multi-Actor Oracles**
+2. **Scenario-Scoped Error Filtering**
+   - Both uncaught `pageerror` and unexpected `console.error` fail `INV-L1-ZERO-RUNTIME-ERRORS`.
+   - Expected fault noise (`video-fault`, `offline-client`, `expected-auth-denial`) is only ignored inside explicit `ctx.withExpectedFault(...)` blocks.
+
+3. **Four Perceptual & Multi-Actor Oracles**
    - **Cesium Geospatial Probe (`cesium-probe.ts`)**: Waits for tile + request settlement across 3 consecutive checks, verifies the WebGL canvas bounding box (`>= 200x200`) and non-uniform PNG capture (`> 8 KB`), checks entity cartographic Haversine distance (`<= 25m`), non-null screen projection (`<= 4px`), and airborne camera FOV ground wedges (`fov:<id>`).
-   - **WebRTC Video Probe (`video-probe.ts`)**: Uses a typed `page.evaluate` callback (zero nested helpers) to sample `<video>` frames onto an offscreen `64x36` canvas and read `getVideoPlaybackQuality().totalVideoFrames`, 64-bit dHash, and mean RGB values. Verifies live motion, drone switch identity (`headerSwitched && (trackChanged || urlChanged) && (hamming >= 4 || chromaDelta > 3.0)`), plus fault and recovery honesty for `video-freeze`, `video-stutter`, and `video-degrade`.
-   - **Telemetry & Freshness Probe (`telemetry-probe.ts`)**: Drives `drone-1` takeoff (failing loudly if takeoff does not reach `>= 12m`), verifies cross-drone isolation against `drone-2`, injects runtime custom telemetry (`gas_sensor`), asserts labels/number/boolean rendering, injects `socket-delay` and `sim-offline` faults asserting honest degradation and recovery back to `live`, and lands `drone-1` cleanly.
-   - **Multi-Actor Probe (`multiuser-probe.ts`)**: Orchestrates 5 browser contexts (`OwnerDesktop`, `FireMobile`, `MedicMobile`, `LateJoinMobile`, `Outsider`) with global `pageerror`/`console.error` capture (`INV-L1-ZERO-RUNTIME-ERRORS`). Tests trusted rapid double-click join idempotency, mobile ergonomics (`>= 44px` bottom nav, `>= 11px` font size, `>= 48px` urgent banner), UI-driven pin and boundary creation + superseding with cross-client convergence on both `OwnerDesktop` and `MedicMobile`, honest urgent-order acknowledgement counts, offline outbox reconnect recovery (zero self-duplication, `Queued` cleared), late-joiner SitRep catch-up pill/modal, outsider lockout + post-close `410`, and rendered `IncidentReviewPage` DOM timeline ordering, scrubber movement, and semantic actor attribution.
+   - **WebRTC Video Probe (`video-probe.ts`)**: Samples `<video>` frames onto an offscreen `64x36` canvas and reads `getVideoPlaybackQuality().totalVideoFrames`, 64-bit dHash, and mean RGB values. Verifies live motion, drone switch identity (`headerSwitched && (trackChanged || urlChanged) && (hamming >= 4 || chromaDelta > 3.0)`), plus fault and recovery honesty for `video-freeze`, `video-stutter`, and `video-degrade`.
+   - **Telemetry & Fault Probe (`telemetry-probe.ts`)**: Drives `drone-1` takeoff (`>= 12m`), verifies cross-drone isolation against `drone-2`, injects runtime custom telemetry (`gas_sensor`), asserts dynamic rendering, and cycles `socket-delay` and `sim-offline` through honest degradation and recovery back to `live`.
+   - **Multi-Actor Probe (`multiuser-probe.ts`)**: Orchestrates 5 browser contexts (`OwnerDesktop`, `FireMobile`, `MedicMobile`, `LateJoinMobile`, `Outsider`). Verifies double-click join idempotency, mobile ergonomics (`>= 44px` tabs, `>= 48px` urgent alert), UI-driven pin & superseded boundary convergence, 1-to-1 direct message confidentiality, CDP 3G field-network throttling (`350ms` latency, `64 KB/s` down) on urgent order acknowledgements, in-browser ARIA semantic accessibility (`role="status"`, `aria-live="assertive"`, zero unlabeled controls), offline outbox recovery, late-joiner SitRep and superseded-boundary consistency, black-box WebSocket wire verification for post-close telemetry revocation, outsider `401`/`403`/`410` lockout, and rendered `IncidentReviewPage` DOM timeline ordering and scrubbing.
 
-3. **Commands & Environment Variables**
-   - `npm run verify` — runs blind verification and writes timestamped reports under `reports/<runId>/` plus a copy under `reports/latest/`.
-   - `npm run matrix` — runs clean baseline (`0` bugs) followed by each catalog bug toggled externally one at a time, writing `reports/matrix-summary.md` and cleaning bugs in `finally`.
-   - `npm run bug -- list | enable <ID...> | disable <ID...> | clear` — manages `/api/dev/bugs` for external testing.
-   - `npm run explore` — runs `llm-explorer.ts` (Symbolic Failure Triage & Follow-Up Hypothesis Generator) on `reports/latest/report.json` and writes `triage.md`.
-   - Environment variables: `APP_URL` (default `http://localhost:4010`), `API_URL` (default `http://localhost:4000`), `REPORT_DIR`, optional `OPENROUTER_API_KEY` / `OPENROUTER_MODEL`, optional `GEMINI_API_KEY` / `GEMINI_MODEL` (sent via `x-goog-api-key` header).
-
-4. **Control API Fault Endpoints Used by Probes**
-   - `POST /api/control/video` (`{ action: 'start' }`)
-   - `POST /api/control/sim` (`{ action: 'reset' | 'start' }`)
-   - `POST /api/control/command` (`{ deviceId, type: 'takeoff' | 'land' }`)
-   - `GET /api/control/state`
-   - `POST /api/control/custom-telemetry` / `DELETE /api/control/custom-telemetry`
-   - `POST /api/control/fault` (`video-freeze`, `video-stutter`, `video-degrade`, `socket-delay`, `sim-offline`) / `DELETE /api/control/fault`
+4. **Commands**
+   - `npm run verify` — runs one blind verification pass (`reports/latest/report.md`).
+   - `npm run matrix` — runs clean baseline (`0` bugs) plus all 11 single-cause bugs toggled externally (`reports/matrix-summary.md`).
+   - `npm run stability -- --runs 10` — runs clean baseline N times to measure pass rate, false-alarm rate, and duration spread (`reports/stability-summary.md`).
+   - `npm run soak -- --minutes 30` — tracks Chromium JS heap, DOM node count, and Cesium entity count over sustained incident activity (`reports/soak-summary.md`).
+   - `npm run explore -- --max-steps 10` — runs the budgeted goal-driven Playwright browser explorer using only semantic accessibility roles/labels (zero `data-testid`) (`reports/explorer/explorer-report.md`).
+   - `npm run bug -- list | enable <ID...> | disable <ID...> | clear` — manages `/api/dev/bugs` for external demos.

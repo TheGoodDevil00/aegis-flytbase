@@ -50,6 +50,8 @@ export interface SymbolicGuiSnapshot {
   hasHorizontalOverflow: boolean;
 }
 
+export type ExpectedFaultKind = 'video-fault' | 'offline-client' | 'expected-auth-denial';
+
 export interface ProbeContext {
   appUrl: string;
   apiUrl: string;
@@ -59,6 +61,7 @@ export interface ProbeContext {
   checksRun: number;
   checksPassed: number;
   recordCheck: (passed: boolean, violation?: Omit<ProbeViolation, 'timestamp'>) => void;
+  withExpectedFault: <T>(kind: ExpectedFaultKind, fn: () => Promise<T>) => Promise<T>;
 }
 
 export interface QaReport {

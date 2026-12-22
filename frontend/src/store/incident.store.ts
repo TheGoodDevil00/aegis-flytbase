@@ -468,7 +468,7 @@ export const useIncidentStore = create<IncidentStoreState>((set, get) => ({
     if (!session || !incident || !selfParticipantId) return;
 
     // Deliberate toggleable defect: optimistic local ack without persisting to backend.
-    if (__runtimeFlags.has('BUG-L1-OPTIMISTIC-CLOSE-LIE')) {
+    if (__runtimeFlags.has('BUG-L1-OPTIMISTIC-ACK-LIE')) {
       set((s) => ({
         messages: s.messages.map((m) =>
           m.id === msgId && !m.ackedBy.includes(selfParticipantId)
@@ -754,8 +754,8 @@ export const useIncidentStore = create<IncidentStoreState>((set, get) => ({
       const batch = get().outbox.slice();
       if (batch.length === 0) return;
 
-      // Deliberate toggleable defect: discard offline outbox on reconnect.
-      if (__runtimeFlags.has('BUG-L3-RECONNECT-LOST-AUDIT')) {
+      // Deliberate toggleable defect: discard offline outbox on reconnect without flushing.
+      if (__runtimeFlags.has('BUG-L3-RECONNECT-LOST-OUTBOX')) {
         const discardedIds = new Set(batch.map((item) => item.id));
         set((s) => {
           const nextOutbox = s.outbox.filter((item) => !discardedIds.has(item.id));

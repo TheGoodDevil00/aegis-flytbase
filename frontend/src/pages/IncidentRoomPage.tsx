@@ -417,6 +417,7 @@ export function IncidentRoomPage() {
         <input
           type="text"
           className="field-input"
+          aria-label="Annotation label"
           placeholder="Label (for example: North boundary)"
           data-testid="map-draft-label"
           value={draftLabel}
@@ -425,6 +426,7 @@ export function IncidentRoomPage() {
         {(mapTool.mode === 'hazard_zone' || mapTool.mode === 'search_sector' || mapTool.mode === 'no_go_line') && activeZones.length > 0 && (
           <select
             className="field-select"
+            aria-label="Supersede existing boundary"
             data-testid="map-draft-supersede"
             value={mapTool.supersedesId ?? ''}
             onChange={(e) => useIncidentStore.getState().setSupersedesId(e.target.value || undefined)}
@@ -438,7 +440,7 @@ export function IncidentRoomPage() {
           </select>
         )}
         {(mapTool.mode === 'hazard_zone' || mapTool.mode === 'search_sector') && (
-          <select className="field-select" value={draftTeam} onChange={(e) => setDraftTeam(e.target.value as AgencyRole | '')}>
+          <select className="field-select" aria-label="Assigned team" value={draftTeam} onChange={(e) => setDraftTeam(e.target.value as AgencyRole | '')}>
             <option value="">No assigned team</option>
             <option value="fire">Fire Dept</option>
             <option value="hazmat">Hazmat / Utility</option>
@@ -574,8 +576,9 @@ export function IncidentRoomPage() {
               </button>
             </div>
             <div className="field-group">
-              <label>Join link</label>
+              <label htmlFor="invite-join-url-input">Join link</label>
               <input
+                id="invite-join-url-input"
                 type="text"
                 readOnly
                 className="field-input mono"

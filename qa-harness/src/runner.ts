@@ -2,7 +2,7 @@ import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { chromium, type Page } from 'playwright';
 import { runMultiUserAndRoomProbes } from './probes/multiuser-probe.js';
-import type { ProbeContext, ProbeViolation, QaReport } from './types.js';
+import type { ExpectedFaultKind, ProbeContext, ProbeViolation, QaReport } from './types.js';
 
 const APP_URL = (process.env.APP_URL ?? 'http://localhost:4010').replace(/\/$/, '');
 const API_URL = (process.env.API_URL ?? 'http://localhost:4000').replace(/\/$/, '');
@@ -16,13 +16,32 @@ interface RuntimeErrorRecord {
   text: string;
 }
 
-function isBenignFaultNoise(text: string): boolean {
-  return (
-    /Failed to load resource.*(404|500|502|503|504|410|403|401)/i.test(text) ||
-    /ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_REFUSED|ERR_ABORTED|net::ERR_/i.test(text) ||
-    /WHEP.*failed|WebRTC.*failed|ICE.*failed/i.test(text) ||
-    /tile.*abort|An error occurred while rendering/i.test(text)
-  );
+/**
+ * Only ignore errors that match an actively-injected fault window,
+ * plus third-party map tile cancellation noise (external tile CDNs in headless mode).
+ * Unexpected 500s, 403/410s, or unprovoked WHEP/WebRTC errors FAIL the run.
+ */
+function isExpectedConsoleError(text: string, activeWindows: Set<ExpectedFaultKind>): boolean {
+  // Third-party tile CDN abort/render cancellation in headless SwiftShader
+  if (/tile.*abort|An error occurred while rendering.*Imagery|openstreetmap\.org|googleapis\.com/i.test(text)) {
+    return true;
+  }
+  if (activeWindows.has('video-fault')) {
+    if (/WHEP|WebRTC|ICE|8889|Failed to load resource.*(404|502|503|504)|ERR_CONNECTION_REFUSED|ERR_ABORTED/i.test(text)) {
+      return true;
+    }
+  }
+  if (activeWindows.has('offline-client')) {
+    if (/ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED|ERR_FAILED|Failed to fetch|net::ERR_/i.test(text)) {
+      return true;
+    }
+  }
+  if (activeWindows.has('expected-auth-denial')) {
+    if (/Failed to load resource.*(401|403|410)/i.test(text)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 async function fetchControlOk(url: string, init?: RequestInit): Promise<void> {
@@ -100,6 +119,15 @@ async function main(): Promise<void> {
   const startedAt = new Date(startedMs).toISOString();
 
   const runtimeErrors: RuntimeErrorRecord[] = [];
+  const activeFaultWindows = new Map<ExpectedFaultKind, number>();
+  const activeWindowSet = (): Set<ExpectedFaultKind> => {
+    const s = new Set<ExpectedFaultKind>();
+    for (const [k, count] of activeFaultWindows.entries()) {
+      if (count > 0) s.add(k);
+    }
+    return s;
+  };
+
   const attachErrorListeners = (page: Page, label: string) => {
     page.on('pageerror', (err) => {
       runtimeErrors.push({
@@ -111,7 +139,7 @@ async function main(): Promise<void> {
     page.on('console', (msg) => {
       if (msg.type() !== 'error') return;
       const text = msg.text();
-      if (!isBenignFaultNoise(text)) {
+      if (!isExpectedConsoleError(text, activeWindowSet())) {
         runtimeErrors.push({
           label,
           kind: 'console.error',
@@ -135,6 +163,16 @@ async function main(): Promise<void> {
         ctx.checksPassed += 1;
       } else if (violation) {
         ctx.violations.push({ ...violation, timestamp: new Date().toISOString() });
+      }
+    },
+    async withExpectedFault<T>(kind: ExpectedFaultKind, fn: () => Promise<T>): Promise<T> {
+      activeFaultWindows.set(kind, (activeFaultWindows.get(kind) ?? 0) + 1);
+      try {
+        return await fn();
+      } finally {
+        const next = (activeFaultWindows.get(kind) ?? 1) - 1;
+        if (next <= 0) activeFaultWindows.delete(kind);
+        else activeFaultWindows.set(kind, next);
       }
     },
   };
@@ -172,18 +210,17 @@ async function main(): Promise<void> {
     await browser.close();
   }
 
-  // Global uncaught runtime error gate (INV-L1-ZERO-RUNTIME-ERRORS)
-  const pageErrors = runtimeErrors.filter((e) => e.kind === 'pageerror');
-  if (pageErrors.length > 0) {
+  // Global uncaught runtime & unexpected console error gate (INV-L1-ZERO-RUNTIME-ERRORS)
+  if (runtimeErrors.length > 0) {
     ctx.recordCheck(false, {
       invariantId: 'INV-L1-ZERO-RUNTIME-ERRORS',
       level: 1,
       category: 'Runtime stability',
       requirementIds: ['NFR-8.1'],
-      summary: `Captured ${pageErrors.length} uncaught pageerror exception(s) during E2E run`,
-      expected: '0 uncaught pageerror exceptions across all browser contexts',
-      observed: pageErrors.map((e) => `[${e.label}] ${e.text.slice(0, 240)}`).join(' | '),
-      reproSteps: ['Run npm run verify against live stack', 'Inspect browser pageerror logs'],
+      summary: `Captured ${runtimeErrors.length} unexpected runtime/console error(s) outside active fault windows`,
+      expected: '0 uncaught pageerror or unexpected console.error events across all browser contexts',
+      observed: runtimeErrors.slice(0, 6).map((e) => `[${e.label} ${e.kind}] ${e.text.slice(0, 200)}`).join(' | '),
+      reproSteps: ['Run npm run verify against live stack', 'Inspect browser pageerror and unexpected console.error logs'],
       evidence: { runtimeErrors },
     });
   } else {

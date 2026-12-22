@@ -551,9 +551,10 @@ function syncIncidentEntities(
   draftMode?: string,
 ): void {
   const validIds = new Set<string>();
-  const swapBug = bugFlags.has('BUG-L2-MAP-COORD-SWAP');
+  const datumDriftBug = bugFlags.has('BUG-L2-MAP-DATUM-DRIFT');
+  // Realistic ~50m latitude datum drift (+0.00045 deg lat ≈ 50m, just 2x above the 25m safety threshold).
   const mapCoord = (pt: GeoPoint) =>
-    swapBug ? { latitude: pt.latitude - 0.015, longitude: pt.longitude + 0.015 } : pt;
+    datumDriftBug ? { latitude: pt.latitude + 0.00045, longitude: pt.longitude } : pt;
   const scrubTime = overrideKeyframe?.timestamp ?? null;
 
   // Participant markers

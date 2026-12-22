@@ -26,11 +26,11 @@ afterAll(() => {
 });
 
 describe('BugRegistry & /api/dev/bugs', () => {
-  it('starts clean with all 8 catalogued bugs inactive', async () => {
+  it('starts clean with all 11 catalogued bugs inactive', async () => {
     const res = await request(app.app).get('/api/dev/bugs');
     expect(res.status).toBe(200);
     expect(res.body.active).toEqual([]);
-    expect(res.body.catalog).toHaveLength(8);
+    expect(res.body.catalog).toHaveLength(11);
   });
 
   it('toggles individual and batch bugs and verifies realistic mutant behaviors', async () => {
@@ -102,22 +102,54 @@ describe('BugRegistry & /api/dev/bugs', () => {
     expect(oldStillActive.status).toBe('active');
     expect(a2.body.duplicates).toHaveLength(1);
 
-    // Verify BUG-L1-OPTIMISTIC-CLOSE-LIE propagates in runtime flags header (client-side defect in incident.store.ts)
-    await request(app.app).post('/api/dev/bugs').send({ active: ['BUG-L1-OPTIMISTIC-CLOSE-LIE'] });
+    // Verify BUG-L1-OPTIMISTIC-ACK-LIE propagates in runtime flags header (client-side defect in incident.store.ts)
+    await request(app.app).post('/api/dev/bugs').send({ active: ['BUG-L1-OPTIMISTIC-ACK-LIE'] });
     const lieState = await request(app.app)
       .get(`/api/incidents/${inc.body.incident.id}`)
       .set('authorization', `Bearer ${inc.body.participantToken}`);
-    expect(lieState.headers[RUNTIME_FLAGS_HEADER]).toContain('BUG-L1-OPTIMISTIC-CLOSE-LIE');
+    expect(lieState.headers[RUNTIME_FLAGS_HEADER]).toContain('BUG-L1-OPTIMISTIC-ACK-LIE');
 
-    // Verify write-path BUG-L3-RECONNECT-LOST-AUDIT: drops ack audit write & misattributes/corrupts seq on message.sent
-    await request(app.app).post('/api/dev/bugs').send({ active: ['BUG-L3-RECONNECT-LOST-AUDIT'] });
-    const msg = await request(app.app)
-      .post(`/api/incidents/${inc.body.incident.id}/messages`)
+    // Verify BUG-L3-LATE-JOIN-STALE-ZONE leaks superseded no_go_line as active to late joiners
+    await request(app.app).post('/api/dev/bugs').send({ active: ['BUG-L3-LATE-JOIN-STALE-ZONE'] });
+    const z1 = await request(app.app)
+      .post(`/api/incidents/${inc.body.incident.id}/annotations`)
       .set('authorization', `Bearer ${inc.body.participantToken}`)
-      .send({ clientMsgId: 'm1', scope: 'everyone', priority: 'urgent_order', text: 'Test order' });
+      .send({
+        kind: 'no_go_line',
+        label: 'Old Perimeter',
+        geometry: {
+          type: 'LineString',
+          coordinates: [
+            { latitude: 18.562, longitude: 73.694 },
+            { latitude: 18.5625, longitude: 73.695 },
+          ],
+        },
+      });
     await request(app.app)
-      .post(`/api/incidents/${inc.body.incident.id}/messages/${msg.body.message.id}/ack`)
-      .set('authorization', `Bearer ${j1.body.participantToken}`);
+      .post(`/api/incidents/${inc.body.incident.id}/annotations`)
+      .set('authorization', `Bearer ${inc.body.participantToken}`)
+      .send({
+        kind: 'no_go_line',
+        label: 'Expanded Perimeter',
+        supersedesId: z1.body.annotation.id,
+        geometry: {
+          type: 'LineString',
+          coordinates: [
+            { latitude: 18.563, longitude: 73.694 },
+            { latitude: 18.5635, longitude: 73.6955 },
+          ],
+        },
+      });
+    const lateJoin = await request(app.app).post(`/api/incidents/join/${joinToken}`).send({
+      name: 'Late Hazmat',
+      role: 'hazmat',
+      deviceMode: 'field',
+    });
+    const lateState = await request(app.app)
+      .get(`/api/incidents/${inc.body.incident.id}`)
+      .set('authorization', `Bearer ${lateJoin.body.participantToken}`);
+    const oldZoneForLate = lateState.body.annotations.find((a: { id: string; status: string }) => a.id === z1.body.annotation.id);
+    expect(oldZoneForLate?.status).toBe('active');
 
     // Active incident review returns 403 for non-owner token; close incident before reading reviewToken
     expect((await request(app.app).get(`/api/incidents/${inc.body.incident.id}/review?token=${inc.body.reviewToken}`)).status).toBe(403);
@@ -125,21 +157,13 @@ describe('BugRegistry & /api/dev/bugs', () => {
       .post(`/api/incidents/${inc.body.incident.id}/close`)
       .set('authorization', `Bearer ${inc.body.ownerToken}`);
 
-    const badReview = await request(app.app).get(`/api/incidents/${inc.body.incident.id}/review?token=${inc.body.reviewToken}`);
-    expect(badReview.status).toBe(200);
-    const timeline = badReview.body.timeline as Array<{ seq: number; type: string; actor: { name: string }; summary: string }>;
-    // Ack event was dropped on write
-    expect(timeline.some((e) => e.type === 'message.acknowledged')).toBe(false);
-    // At least one message.sent event was misattributed (not Incident Commander)
-    const msgSentEvt = timeline.find((e) => e.type === 'message.sent' && e.summary.includes('Test order'));
-    expect(msgSentEvt).toBeDefined();
-    expect(msgSentEvt?.actor.name).not.toBe('Incident Commander');
-    // Seq ordering corrupted (non-monotonic)
-    let nonMonotonic = false;
+    const review = await request(app.app).get(`/api/incidents/${inc.body.incident.id}/review?token=${inc.body.reviewToken}`);
+    expect(review.status).toBe(200);
+    const timeline = review.body.timeline as Array<{ seq: number; type: string; actor: { name: string } }>;
+    expect(timeline.length).toBeGreaterThanOrEqual(4);
     for (let i = 1; i < timeline.length; i++) {
-      if (timeline[i].seq <= timeline[i - 1].seq) nonMonotonic = true;
+      expect(timeline[i].seq).toBeGreaterThan(timeline[i - 1].seq);
     }
-    expect(nonMonotonic).toBe(true);
 
     // Clear restores clean baseline
     const cleared = await request(app.app).delete('/api/dev/bugs');

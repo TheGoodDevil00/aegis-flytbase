@@ -25,6 +25,8 @@ export function FlashOrderBanner({ order, participants, selfParticipantId, onAck
     return (
       <button
         type="button"
+        role="alert"
+        aria-live="assertive"
         className="field-urgent-bar"
         data-testid={TESTIDS.flashOrderBanner}
         onClick={() => onAck(order.id)}
@@ -39,7 +41,7 @@ export function FlashOrderBanner({ order, participants, selfParticipantId, onAck
   const pending = eligible.filter((p) => !order.ackedBy.includes(p.id));
 
   return (
-    <div data-testid={TESTIDS.flashOrderBanner}>
+    <div role="alert" aria-live="assertive" data-testid={TESTIDS.flashOrderBanner}>
       <div className="flash-banner">
         <div className="flash-banner-main">
           <IconShieldAlert size={16} />

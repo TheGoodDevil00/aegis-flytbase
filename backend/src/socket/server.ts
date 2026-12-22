@@ -387,6 +387,10 @@ export function attachSocket(httpServer: HttpServer, deps: SocketDeps): SocketHu
       return;
     }
     if ((patch.type === 'message' && patch.scope === 'direct') || patch.type === 'handover_token') {
+      if (patch.type === 'message' && patch.scope === 'direct' && deps.bugs?.isEnabled('BUG-L3-DIRECT-MSG-LEAK')) {
+        ns.to(incidentRoom(incidentId)).emit(INCIDENT_SOCKET_EVENTS.STATE_PATCH, patch);
+        return;
+      }
       if (patch.targetParticipantId) {
         let target = ns.to(incidentParticipantRoom(incidentId, patch.targetParticipantId));
         if (patch.senderParticipantId) target = target.to(incidentParticipantRoom(incidentId, patch.senderParticipantId));
@@ -428,6 +432,10 @@ export function attachSocket(httpServer: HttpServer, deps: SocketDeps): SocketHu
     const ns = io.of('/');
     const room = incidentRoom(incidentId);
     ns.to(room).emit(INCIDENT_SOCKET_EVENTS.CLOSED, { incidentId, incident });
+    if (deps.bugs?.isEnabled('BUG-L3-CLOSED-SOCKET-LEAK')) {
+      // Realistic socket lifecycle bug: notifies UI of close but forgets to evict sockets from live telemetry rooms.
+      return;
+    }
     for (const sock of ns.sockets.values()) {
       const session = socketIncidentSession.get(sock);
       if (session?.incidentId === incidentId) {

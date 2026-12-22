@@ -197,11 +197,11 @@ describe('protocol extensions', () => {
     expect(CLIENT_EVENTS.DEVICE_TELEMETRY).toBe('DeviceTelemetry');
   });
 
-  it('computes haversine distance and ships all 8 catalogued bugs', () => {
+  it('computes haversine distance and ships all 11 catalogued bugs', () => {
     const d = haversineDistanceM({ latitude: 18.5613, longitude: 73.6944 }, { latitude: 18.5623, longitude: 73.6944 });
     expect(d).toBeGreaterThan(105);
     expect(d).toBeLessThan(120);
-    expect(ALL_BUG_IDS).toHaveLength(8);
+    expect(ALL_BUG_IDS).toHaveLength(11);
     expect(BUG_CATALOG.map((b) => b.id)).toEqual(ALL_BUG_IDS);
   });
 });

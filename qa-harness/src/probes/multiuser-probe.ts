@@ -47,6 +47,19 @@ export async function runMultiUserAndRoomProbes(
     attachErrorListeners(latePage, 'LateJoinMobile');
     attachErrorListeners(outsiderPage, 'Outsider');
 
+    // Black-box WebSocket wire observer on FireMobile to verify post-close telemetry revocation
+    let incidentClosedAtMs: number | null = null;
+    const postCloseTelemetryFrames: string[] = [];
+    firePage.on('websocket', (ws) => {
+      ws.on('framereceived', (frame) => {
+        if (incidentClosedAtMs === null) return;
+        const payload = typeof frame.payload === 'string' ? frame.payload : '';
+        if (payload.includes('/telemetry/') || payload.includes('telemetry:wildcard')) {
+          postCloseTelemetryFrames.push(payload.slice(0, 120));
+        }
+      });
+    });
+
     // 1. Wait for drones to load before starting incident so assignedDroneIds is populated.
     await ownerPage.goto(ctx.appUrl, { waitUntil: 'domcontentloaded' });
     await ownerPage.waitForSelector('[data-testid="device-row-drone-1"]', { timeout: 15_000 });
@@ -291,13 +304,76 @@ export async function runMultiUserAndRoomProbes(
       ctx.recordCheck(true);
     }
 
-    // 5. Urgent order & honest acknowledgement (INV-L1-HONEST-ACK)
-    await ownerPage.locator('[data-testid="comms-urgent-toggle"]').check();
-    await ownerPage.fill('[data-testid="comms-input"]', 'All crews pull back north of access road');
-    await ownerPage.click('[data-testid="comms-send-btn"]');
-    await firePage.waitForSelector('[data-testid="flash-order-banner"]', { timeout: 10_000 });
+    // 5. Direct 1-to-1 message confidentiality (INV-L3-MESSAGE-CONFIDENTIALITY) using semantic locators
+    await ownerPage.getByLabel('Message audience').selectOption('direct');
+    const raoOptionValue = await ownerPage
+      .getByLabel('Direct recipient')
+      .locator('option')
+      .evaluateAll((opts) => {
+        const match = opts.find((o) => o.textContent?.includes('Capt. Rao'));
+        return match ? (match as HTMLOptionElement).value : '';
+      });
+    if (raoOptionValue) {
+      const secretDirectText = 'Private to Capt. Rao: hold north wall, hotspot confirmed';
+      await ownerPage.getByLabel('Direct recipient').selectOption(raoOptionValue);
+      await ownerPage.getByLabel('Message text').fill(secretDirectText);
+      await ownerPage.getByRole('button', { name: 'Send message' }).click();
 
-    const bannerHeight = await firePage.locator('[data-testid="flash-order-banner"]').evaluate((el) => el.getBoundingClientRect().height);
+      // Switch FireMobile & MedicMobile to Comms tab to observe delivery
+      await firePage.locator('.field-nav-btn:has-text("Comms")').click();
+      await medicPage.locator('.field-nav-btn:has-text("Comms")').click();
+      const fireReceivedDirect = await waitForCondition(async () => {
+        const t = (await firePage.locator('[data-testid="comms-panel"]').textContent()) ?? '';
+        return t.includes(secretDirectText);
+      }, 6_000, 250);
+      await medicPage.waitForTimeout(800);
+      const medicTextAfterDirect = (await medicPage.locator('[data-testid="comms-panel"]').textContent()) ?? '';
+      const medicLeakedDirect = medicTextAfterDirect.includes(secretDirectText);
+
+      if (!fireReceivedDirect || medicLeakedDirect) {
+        const shot = await safeScreenshot(medicPage, ctx.reportDir, 'l3-direct-msg-leak');
+        ctx.recordCheck(false, {
+          invariantId: 'INV-L3-MESSAGE-CONFIDENTIALITY',
+          level: 3,
+          category: 'Security and permissions',
+          requirementIds: ['FR-4.2', 'NFR-8.4'],
+          summary: medicLeakedDirect
+            ? 'Direct 1-to-1 message leaked to unrelated third-party agency (Lead Nair / Paramedics)'
+            : 'Direct 1-to-1 message failed to reach intended recipient Capt. Rao',
+          expected: 'Capt. Rao receives direct message AND Lead Nair does NOT see it',
+          observed: `fireReceivedDirect=${fireReceivedDirect}, medicLeakedDirect=${medicLeakedDirect}`,
+          reproSteps: [
+            'Owner selects Direct message -> Capt. Rao and sends private update',
+            'Check FireMobile Comms panel (must contain message)',
+            'Check MedicMobile Comms panel (must NOT contain message)',
+          ],
+          screenshotPath: shot,
+        });
+      } else {
+        ctx.recordCheck(true);
+      }
+
+      // Reset Owner scope back to Everyone & FireMobile back to Map
+      await ownerPage.getByLabel('Message audience').selectOption('everyone');
+      await firePage.locator('.field-nav-btn:has-text("Map")').click();
+    }
+
+    // 5b. Degraded field LTE/3G throttling on FireMobile via CDP + Urgent order & honest ack (INV-L1-HONEST-ACK + INV-L3-SLOW-NETWORK-RESILIENCE)
+    const fireCdp = await fireContext.newCDPSession(firePage);
+    await fireCdp.send('Network.enable');
+    await fireCdp.send('Network.emulateNetworkConditions', {
+      offline: false,
+      latency: 350,
+      downloadThroughput: 64 * 1024,
+      uploadThroughput: 32 * 1024,
+    });
+
+    await ownerPage.getByLabel('Urgent order').check();
+    await ownerPage.getByLabel('Message text').fill('All crews pull back north of access road');
+    await ownerPage.getByRole('button', { name: 'Send message' }).click();
+    await firePage.getByRole('alert').waitFor({ state: 'visible', timeout: 12_000 });
+
+    const bannerHeight = await firePage.getByRole('alert').evaluate((el) => el.getBoundingClientRect().height);
     if (bannerHeight < 48) {
       const shot = await safeScreenshot(firePage, ctx.reportDir, 'l1-urgent-banner-height');
       ctx.recordCheck(false, {
@@ -308,18 +384,100 @@ export async function runMultiUserAndRoomProbes(
         summary: `Urgent order banner height (${Math.round(bannerHeight)}px) is below 48px mobile readability floor`,
         expected: 'bannerHeight >= 48px',
         observed: `${Math.round(bannerHeight)}px`,
-        reproSteps: ['Issue urgent order', 'Measure [data-testid="flash-order-banner"] height on 390x844 mobile'],
+        reproSteps: ['Issue urgent order', 'Measure role="alert" banner height on 390x844 mobile'],
         screenshotPath: shot,
       });
     } else {
       ctx.recordCheck(true);
     }
 
-    await firePage.click('[data-testid="flash-order-ack-btn"]');
-    await waitForCondition(async () => {
+    // In-browser ARIA & semantic accessibility audit (INV-L3-ACCESSIBILITY)
+    const a11yAudit = await ownerPage.evaluate(() => {
+      const statusPills = Array.from(document.querySelectorAll('[data-freshness]'));
+      const pillsMissingAria = statusPills.filter(
+        (el) => el.getAttribute('role') !== 'status' || !(el.getAttribute('aria-label') ?? '').trim(),
+      ).length;
+      const alertBanner = document.querySelector('[role="alert"][aria-live="assertive"]');
+      const visibleControls = Array.from(document.querySelectorAll('button, input, select, textarea')).filter((el) => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+      });
+      const unlabeledControls = visibleControls
+        .filter((el) => {
+          const aria = (el.getAttribute('aria-label') ?? el.getAttribute('aria-labelledby') ?? '').trim();
+          const text = (el.textContent ?? '').trim();
+          const title = (el.getAttribute('title') ?? '').trim();
+          const id = el.getAttribute('id');
+          const hasForLabel = id ? Boolean(document.querySelector(`label[for="${CSS.escape(id)}"]`)) : false;
+          const insideLabel = Boolean(el.closest('label'));
+          return !aria && !text && !title && !hasForLabel && !insideLabel;
+        })
+        .map((el) => el.outerHTML.slice(0, 80));
+      const ids = Array.from(document.querySelectorAll('[id]')).map((el) => el.id).filter(Boolean);
+      const dupIds = ids.filter((id, i) => ids.indexOf(id) !== i);
+      return {
+        statusPillCount: statusPills.length,
+        pillsMissingAria,
+        hasAssertiveAlert: Boolean(alertBanner),
+        unlabeledCount: unlabeledControls.length,
+        unlabeledSample: unlabeledControls.slice(0, 3),
+        dupIds,
+      };
+    });
+    if (
+      a11yAudit.statusPillCount === 0 ||
+      a11yAudit.pillsMissingAria > 0 ||
+      !a11yAudit.hasAssertiveAlert ||
+      a11yAudit.unlabeledCount > 0 ||
+      a11yAudit.dupIds.length > 0
+    ) {
+      const shot = await safeScreenshot(ownerPage, ctx.reportDir, 'l3-accessibility-audit');
+      ctx.recordCheck(false, {
+        invariantId: 'INV-L3-ACCESSIBILITY',
+        level: 3,
+        category: 'Accessibility',
+        requirementIds: ['NFR-8.2'],
+        summary: 'Live incident room failed ARIA semantic accessibility audit',
+        expected: 'All freshness pills have role="status" + aria-label, urgent order has assertive role="alert", 0 unlabeled controls, 0 duplicate IDs',
+        observed: JSON.stringify(a11yAudit),
+        reproSteps: ['Inspect live IncidentRoomPage with active urgent order', 'Run DOM ARIA & label audit'],
+        screenshotPath: shot,
+      });
+    } else {
+      ctx.recordCheck(true);
+    }
+
+    await firePage.getByRole('alert').click();
+    const ackConvergedUnder3G = await waitForCondition(async () => {
       const t = (await ownerPage.locator('[data-testid="flash-order-ack-count"]').textContent()) ?? '';
       return /Acknowledged\s+[1-9]\d*\//.test(t);
-    }, 8_000, 250);
+    }, 10_000, 250);
+
+    // Restore normal network on FireMobile after verifying throttled 3G convergence
+    await fireCdp.send('Network.emulateNetworkConditions', {
+      offline: false,
+      latency: 0,
+      downloadThroughput: -1,
+      uploadThroughput: -1,
+    });
+    await fireCdp.detach().catch(() => undefined);
+
+    if (!ackConvergedUnder3G) {
+      const shot = await safeScreenshot(ownerPage, ctx.reportDir, 'l3-slow-network-ack');
+      ctx.recordCheck(false, {
+        invariantId: 'INV-L3-SLOW-NETWORK-RESILIENCE',
+        level: 3,
+        category: 'Network and recovery',
+        requirementIds: ['NFR-8.3'],
+        summary: 'Urgent order acknowledgement did not converge within 10s under 350ms/64KBps throttled field network',
+        expected: 'Owner ack counter increments within 10s under CDP 3G throttling',
+        observed: (await ownerPage.locator('[data-testid="flash-order-ack-count"]').textContent()) ?? 'missing',
+        reproSteps: ['Throttle FireMobile via CDP to 350ms latency / 64KBps down / 32KBps up', 'Issue urgent order and tap acknowledge'],
+        screenshotPath: shot,
+      });
+    } else {
+      ctx.recordCheck(true);
+    }
 
     await ownerPage.click('[data-testid="flash-order-ack-count"]');
     const ownerAckText = (await ownerPage.locator('[data-testid="flash-order-ack-count"]').textContent()) ?? '';
@@ -346,25 +504,26 @@ export async function runMultiUserAndRoomProbes(
     }
 
     // 6. Offline outbox & reconnect sync recovery (INV-L3-OFFLINE-RECOVERY)
-    await medicPage.locator('.field-nav-btn:has-text("Comms")').click();
-    await medicContext.setOffline(true);
-    await medicPage.waitForTimeout(500);
-    await medicPage.fill('[data-testid="comms-input"]', 'Staging ambulance at West Gate');
-    await medicPage.click('[data-testid="comms-send-btn"]');
+    await ctx.withExpectedFault('offline-client', async () => {
+      await medicContext.setOffline(true);
+      await medicPage.waitForTimeout(500);
+      await medicPage.getByLabel('Message text').fill('Staging ambulance at West Gate');
+      await medicPage.getByRole('button', { name: 'Send message' }).click();
 
-    await ownerPage.fill('[data-testid="comms-input"]', 'Gas utility isolating main valve');
-    await ownerPage.click('[data-testid="comms-send-btn"]');
-    await waitForCondition(async () => {
-      const t = (await ownerPage.locator('[data-testid="comms-panel"]').textContent()) ?? '';
-      return t.includes('Gas utility isolating main valve');
-    }, 5_000, 200);
+      await ownerPage.getByLabel('Message text').fill('Gas utility isolating main valve');
+      await ownerPage.getByRole('button', { name: 'Send message' }).click();
+      await waitForCondition(async () => {
+        const t = (await ownerPage.locator('[data-testid="comms-panel"]').textContent()) ?? '';
+        return t.includes('Gas utility isolating main valve');
+      }, 5_000, 200);
 
-    await medicContext.setOffline(false);
-    await waitForCondition(async () => {
-      const oText = (await ownerPage.locator('[data-testid="comms-panel"]').textContent()) ?? '';
-      const mText = (await medicPage.locator('[data-testid="comms-panel"]').textContent()) ?? '';
-      return oText.includes('Staging ambulance at West Gate') && mText.includes('Gas utility isolating main valve') && !mText.includes('Queued');
-    }, 10_000, 300);
+      await medicContext.setOffline(false);
+      await waitForCondition(async () => {
+        const oText = (await ownerPage.locator('[data-testid="comms-panel"]').textContent()) ?? '';
+        const mText = (await medicPage.locator('[data-testid="comms-panel"]').textContent()) ?? '';
+        return oText.includes('Staging ambulance at West Gate') && mText.includes('Gas utility isolating main valve') && !mText.includes('Queued');
+      }, 10_000, 300);
+    });
 
     const ownerCommsText = (await ownerPage.locator('[data-testid="comms-panel"]').textContent()) ?? '';
     const medicCommsText = (await medicPage.locator('[data-testid="comms-panel"]').textContent()) ?? '';
@@ -429,6 +588,31 @@ export async function runMultiUserAndRoomProbes(
       ctx.recordCheck(true);
     }
 
+    // 7b. Late-joiner boundary consistency (INV-L3-LATE-JOIN-CONSISTENCY): superseded v1 boundary must NOT appear active
+    await dismissSitrepIfOpen(latePage);
+    await waitForCesiumSettled(latePage, 12_000);
+    const lateEntities = await listMapEntities(latePage);
+    const lateZones = lateEntities.filter((e) => e.id.startsWith('annl:') && e.labelText?.includes('North No-Go'));
+    const lateHasV2 = lateZones.some((e) => e.labelText?.includes('(v2)'));
+    const lateHasStaleV1 = lateZones.some((e) => e.labelText?.includes('(v1)'));
+
+    if (lateZones.length !== 1 || !lateHasV2 || lateHasStaleV1) {
+      const shot = await safeScreenshot(latePage, ctx.reportDir, 'l3-late-join-stale-zone');
+      ctx.recordCheck(false, {
+        invariantId: 'INV-L3-LATE-JOIN-CONSISTENCY',
+        level: 3,
+        category: 'State and persistence',
+        requirementIds: ['FR-2.4', 'FR-5.1'],
+        summary: 'Late joiner received superseded hazard boundary as still active',
+        expected: 'LateJoinMobile sees exactly 1 active North No-Go boundary labeled (v2) and 0 (v1) boundaries',
+        observed: `lateZones=${lateZones.length}, labels=[${lateZones.map((z) => z.labelText).join(', ')}]`,
+        reproSteps: ['Supersede North No-Go v1 with v2', 'Join mid-incident as Hazmat Lead Joshi', 'Inspect active map boundaries on LateJoinMobile'],
+        screenshotPath: shot,
+      });
+    } else {
+      ctx.recordCheck(true);
+    }
+
     // 8. Run Level 2 Telemetry, FOV, Dynamic Schema, Video, and Freshness probes inside active IncidentRoomPage
     await assertDroneTelemetryBinding(ownerPage, ctx);
     await assertDroneFovRendered(ownerPage, ctx, 'drone-1');
@@ -436,32 +620,71 @@ export async function runMultiUserAndRoomProbes(
     await runVideoProbes(ownerPage, ctx);
     await assertTelemetryDelayAndOfflineFreshness(ownerPage, ctx);
 
-    // 9. Security boundary, outsider isolation, closure lock & rendered immutable audit review
-    const unauthRes = await fetch(`${ctx.apiUrl}/api/incidents/${incidentId}`);
+    // 9. Security boundary, outsider isolation, closure lock & post-close socket revocation
+    const { unauthRes, outsiderLeaked, joinClosedRes, fireClosedText, firePostCloseInputs } = await ctx.withExpectedFault(
+      'expected-auth-denial',
+      async () => {
+        const unauth = await fetch(`${ctx.apiUrl}/api/incidents/${incidentId}`);
 
-    // Outsider tries navigating directly to /incidents/:id without any token
-    await outsiderPage.goto(`${ctx.appUrl}/incidents/${incidentId}`, { waitUntil: 'domcontentloaded' });
-    await outsiderPage.waitForTimeout(800);
-    const outsiderBody = ((await outsiderPage.textContent('body')) ?? '').toLowerCase();
-    const outsiderLeaked =
-      (await outsiderPage.locator('[data-testid="map-canvas"], [data-testid="comms-panel"]').count()) > 0 ||
-      outsiderBody.includes('all crews pull back') ||
-      outsiderBody.includes('staging ambulance');
+        // Outsider tries navigating directly to /incidents/:id without any token
+        await outsiderPage.goto(`${ctx.appUrl}/incidents/${incidentId}`, { waitUntil: 'domcontentloaded' });
+        await outsiderPage.waitForTimeout(800);
+        const outsiderBody = ((await outsiderPage.textContent('body')) ?? '').toLowerCase();
+        const leaked =
+          (await outsiderPage.locator('[data-testid="map-canvas"], [data-testid="comms-panel"]').count()) > 0 ||
+          outsiderBody.includes('all crews pull back') ||
+          outsiderBody.includes('staging ambulance');
 
-    // Owner ends incident via UI
-    await ownerPage.click('[data-testid="end-incident-btn"]');
-    await ownerPage.click('[data-testid="end-incident-confirm-btn"]');
-    await ownerPage.waitForURL(/\/review\/inc-/);
-    await ownerPage.waitForSelector('[data-testid="review-timeline-list"]', { timeout: 10_000 });
+        // Owner ends incident via UI
+        await ownerPage.click('[data-testid="end-incident-btn"]');
+        await ownerPage.click('[data-testid="end-incident-confirm-btn"]');
+        await ownerPage.waitForURL(/\/review\/inc-/);
+        await ownerPage.waitForSelector('[data-testid="review-timeline-list"]', { timeout: 10_000 });
 
-    await waitForCondition(async () => {
-      const t = ((await firePage.textContent('body')) ?? '').toLowerCase();
-      return t.includes('closed');
-    }, 8_000, 250);
+        await waitForCondition(async () => {
+          const t = ((await firePage.textContent('body')) ?? '').toLowerCase();
+          return t.includes('closed');
+        }, 8_000, 250);
 
-    const fireClosedText = (await firePage.textContent('body')) ?? '';
-    const firePostCloseInputs = await firePage.locator('[data-testid="comms-input"], [data-testid="comms-send-btn"]').count();
-    const joinClosedRes = await fetch(`${ctx.apiUrl}/api/incidents/join/${joinUrl.split('/join/')[1]}`);
+        // Start counting any post-close telemetry frames leaked over FireMobile's open WebSocket
+        postCloseTelemetryFrames.length = 0;
+        incidentClosedAtMs = Date.now();
+        await firePage.waitForTimeout(1800);
+
+        const fClosedText = (await firePage.textContent('body')) ?? '';
+        const fPostCloseInputs = await firePage.locator('[data-testid="comms-input"], [data-testid="comms-send-btn"]').count();
+        const jClosedRes = await fetch(`${ctx.apiUrl}/api/incidents/join/${joinUrl.split('/join/')[1]}`);
+        return {
+          unauthRes: unauth,
+          outsiderLeaked: leaked,
+          joinClosedRes: jClosedRes,
+          fireClosedText: fClosedText,
+          firePostCloseInputs: fPostCloseInputs,
+        };
+      },
+    );
+
+    if (postCloseTelemetryFrames.length > 0) {
+      const shot = await safeScreenshot(firePage, ctx.reportDir, 'l3-post-close-socket-leak');
+      ctx.recordCheck(false, {
+        invariantId: 'INV-L3-POST-CLOSE-REVOCATION',
+        level: 3,
+        category: 'Security and permissions',
+        requirementIds: ['FR-1.6', 'NFR-8.4'],
+        summary: `External participant WebSocket still received ${postCloseTelemetryFrames.length} live telemetry frame(s) after incident closed`,
+        expected: '0 telemetry WebSocket frames delivered to FireMobile after incident close',
+        observed: `${postCloseTelemetryFrames.length} frames (sample: ${postCloseTelemetryFrames[0]})`,
+        reproSteps: [
+          'Observe FireMobile WebSocket frames via Playwright page.on("websocket")',
+          'Close incident as Owner',
+          'Wait 1.8s and verify 0 telemetry frames arrive on FireMobile socket',
+        ],
+        screenshotPath: shot,
+        evidence: { sampleFrames: postCloseTelemetryFrames.slice(0, 5) },
+      });
+    } else {
+      ctx.recordCheck(true);
+    }
 
     if (
       ![401, 403].includes(unauthRes.status) ||

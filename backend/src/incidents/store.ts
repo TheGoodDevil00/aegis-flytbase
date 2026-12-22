@@ -316,29 +316,13 @@ export class IncidentManager {
   ): AuditEvent {
     const seq = inc.record.latestSeq + 1;
     inc.record.latestSeq = seq;
-    let eventSeq = seq;
-    let eventActor = actor;
-    if (this.bugs.isEnabled('BUG-L3-RECONNECT-LOST-AUDIT') && type === 'message.sent') {
-      // Realistic write-path defect: misattribute sender to another participant (or stale owner) and corrupt seq order.
-      const wrongActor =
-        Array.from(inc.participants.values()).find((p) => p.id !== actor.id && p.leftAt === null) ??
-        inc.participants.get(inc.record.ownerParticipantId);
-      if (wrongActor && wrongActor.id !== actor.id) {
-        eventActor = { id: wrongActor.id, name: wrongActor.name, role: wrongActor.role };
-      } else {
-        eventActor = { id: 'system', name: 'Dispatch System', role: 'system' };
-      }
-      if (seq > 2) {
-        eventSeq = seq - 2;
-      }
-    }
     const event: AuditEvent = {
       id: makeId('evt'),
       incidentId: inc.record.id,
-      seq: eventSeq,
+      seq,
       timestamp: Date.now(),
       type,
-      actor: eventActor,
+      actor,
       summary,
       ...(contextRef ? { contextRef } : {}),
       payload,
@@ -650,12 +634,22 @@ export class IncidentManager {
       this.markEligibleMessagesDelivered(inc, self);
     }
 
+    const lateJoinStaleZoneBug =
+      this.bugs.isEnabled('BUG-L3-LATE-JOIN-STALE-ZONE') &&
+      self !== undefined &&
+      self.id !== inc.record.ownerParticipantId &&
+      inc.annotations.some((a) => a.status === 'superseded');
+
     return {
       incident: { ...inc.record },
       selfParticipantId: self?.id ?? null,
       roleMode: inc.record.status === 'closed' || resolution.kind === 'review' ? 'readonly_reviewer' : 'live_participant',
       participants: Array.from(inc.participants.values()).map((p) => ({ ...p })),
-      annotations: inc.annotations.map((a) => ({ ...a })),
+      annotations: inc.annotations.map((a) =>
+        lateJoinStaleZoneBug && a.status === 'superseded' && (a.kind === 'no_go_line' || a.kind === 'hazard_zone')
+          ? { ...a, status: 'active' as const, supersededById: undefined }
+          : { ...a },
+      ),
       messages,
       observations: inc.observations.map((o) => ({ ...o })),
       droneRequests: inc.droneRequests.map((r) => ({ ...r })),
@@ -1108,24 +1102,21 @@ export class IncidentManager {
     if (!msg.deliveredTo.includes(p.id)) msg.deliveredTo.push(p.id);
     if (!msg.ackedBy.includes(p.id)) {
       msg.ackedBy.push(p.id);
-      // Realistic write-path defect: drop ack audit write when BUG-L3-RECONNECT-LOST-AUDIT is enabled.
-      if (!this.bugs.isEnabled('BUG-L3-RECONNECT-LOST-AUDIT')) {
-        this.appendAudit(
-          inc,
-          'message.acknowledged',
-          { id: p.id, name: p.name, role: p.role },
-          `${p.name} acknowledged: ${msg.text.slice(0, 60)}`,
-          {
-            messageId: msg.id,
-            priority: msg.priority,
-            scope: msg.scope,
-            targetRole: msg.targetRole,
-            targetParticipantId: msg.targetParticipantId,
-            senderParticipantId: msg.sender.id,
-          },
-          msg.contextRef,
-        );
-      }
+      this.appendAudit(
+        inc,
+        'message.acknowledged',
+        { id: p.id, name: p.name, role: p.role },
+        `${p.name} acknowledged: ${msg.text.slice(0, 60)}`,
+        {
+          messageId: msg.id,
+          priority: msg.priority,
+          scope: msg.scope,
+          targetRole: msg.targetRole,
+          targetParticipantId: msg.targetParticipantId,
+          senderParticipantId: msg.sender.id,
+        },
+        msg.contextRef,
+      );
       this.hooks.onPatch?.(inc.record.id, {
         type: 'message',
         payload: { ...msg, deliveredTo: [...msg.deliveredTo], ackedBy: [...msg.ackedBy] },
@@ -1334,7 +1325,11 @@ export class IncidentManager {
     }
 
     const activeUrgentOrders = inc.messages.filter((m) => m.priority === 'urgent_order');
-    const activeHazardsAndZones = inc.annotations.filter((a) => a.status === 'active');
+    const activeHazardsAndZones = this.bugs.isEnabled('BUG-L3-LATE-JOIN-STALE-ZONE')
+      ? inc.annotations.filter(
+          (a) => a.status === 'active' || (a.status === 'superseded' && (a.kind === 'no_go_line' || a.kind === 'hazard_zone')),
+        )
+      : inc.annotations.filter((a) => a.status === 'active');
     const airborneDrones = inc.record.assignedDroneIds
       .map((id) => {
         const cache = this.droneCache.get(id);

@@ -7,6 +7,8 @@
     "typecheck": "tsc --noEmit",
     "verify": "tsx src/runner.ts",
     "matrix": "tsx src/matrix.ts",
+    "stability": "tsx src/stability.ts",
+    "soak": "tsx src/soak.ts",
     "bug": "tsx src/bug-cli.ts",
     "explore": "tsx src/llm-explorer.ts"
   },

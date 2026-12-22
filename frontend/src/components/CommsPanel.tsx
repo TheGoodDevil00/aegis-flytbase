@@ -334,6 +334,7 @@ export function CommsPanel({
             <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
               <select
                 className="field-select"
+                aria-label="Message audience"
                 style={{ width: 'auto', flex: 1, padding: '6px 8px' }}
                 data-testid={TESTIDS.commsScopeSelect}
                 value={scope}
@@ -358,6 +359,7 @@ export function CommsPanel({
             {scope === 'direct' && (
               <select
                 className="field-select"
+                aria-label="Direct recipient"
                 style={{ padding: '6px 8px' }}
                 value={targetParticipantId}
                 onChange={(e) => setTargetParticipantId(e.target.value)}
@@ -377,6 +379,7 @@ export function CommsPanel({
               <input
                 type="text"
                 className="field-input"
+                aria-label="Message text"
                 placeholder={urgent ? 'Issue urgent order' : 'Write update'}
                 data-testid={TESTIDS.commsInput}
                 value={text}

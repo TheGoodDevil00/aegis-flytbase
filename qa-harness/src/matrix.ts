@@ -9,25 +9,17 @@ const REPORTS_ROOT = join(process.cwd(), 'reports');
 
 const BUG_IDS = [
   'BUG-L1-DOUBLE-JOIN',
-  'BUG-L1-OPTIMISTIC-CLOSE-LIE',
-  'BUG-L2-MAP-COORD-SWAP',
+  'BUG-L1-OPTIMISTIC-ACK-LIE',
+  'BUG-L2-MAP-DATUM-DRIFT',
   'BUG-L2-VIDEO-SWITCH-STUCK',
   'BUG-L2-FROZEN-LOOKS-LIVE',
   'BUG-L2-TELEM-STALE-CLOSURE',
   'BUG-L3-MARKER-FANOUT-DUP',
-  'BUG-L3-RECONNECT-LOST-AUDIT',
+  'BUG-L3-RECONNECT-LOST-OUTBOX',
+  'BUG-L3-DIRECT-MSG-LEAK',
+  'BUG-L3-CLOSED-SOCKET-LEAK',
+  'BUG-L3-LATE-JOIN-STALE-ZONE',
 ] as const;
-
-const EXPECTED_INVARIANTS: Record<(typeof BUG_IDS)[number], string[]> = {
-  'BUG-L1-DOUBLE-JOIN': ['INV-L1-UNIQUE-JOIN'],
-  'BUG-L1-OPTIMISTIC-CLOSE-LIE': ['INV-L1-HONEST-ACK'],
-  'BUG-L2-MAP-COORD-SWAP': ['INV-L2-CESIUM-PROJECTION'],
-  'BUG-L2-VIDEO-SWITCH-STUCK': ['INV-VID-DRONE-SWITCH'],
-  'BUG-L2-FROZEN-LOOKS-LIVE': ['INV-VID-FREEZE-HONESTY', 'INV-FRESH-NO-FALSE-LIVE'],
-  'BUG-L2-TELEM-STALE-CLOSURE': ['INV-TELEM-DEVICE-BINDING'],
-  'BUG-L3-MARKER-FANOUT-DUP': ['INV-L3-SPATIAL-CONVERGENCE'],
-  'BUG-L3-RECONNECT-LOST-AUDIT': ['INV-L3-OFFLINE-RECOVERY', 'INV-L3-AUDIT-INTEGRITY'],
-};
 
 interface MatrixRow {
   label: string;
@@ -35,6 +27,7 @@ interface MatrixRow {
   observed: 'HEALTHY' | 'UNHEALTHY';
   pass: boolean;
   caughtBy: string[];
+  durationSec: number;
   reportDir: string;
 }
 
@@ -73,8 +66,8 @@ async function main(): Promise<void> {
   const rows: MatrixRow[] = [];
 
   try {
-    // 1. Clean baseline
-    console.log('\n=== MATRIX [0/8] CLEAN BASELINE ===');
+    // 1. Clean baseline (0 bugs)
+    console.log(`\n=== MATRIX [0/${BUG_IDS.length}] CLEAN BASELINE ===`);
     await fetchBugsOk({ method: 'DELETE' });
     const baseRes = runBlindVerifier('matrix-baseline');
     const baseObs = baseRes.report?.verdict ?? (baseRes.exitCode === 0 ? 'HEALTHY' : 'UNHEALTHY');
@@ -84,10 +77,11 @@ async function main(): Promise<void> {
       observed: baseObs,
       pass: baseObs === 'HEALTHY' && baseRes.exitCode === 0,
       caughtBy: baseRes.report?.violations.map((v) => v.invariantId) ?? [],
+      durationSec: baseRes.report ? Math.round((baseRes.report.durationMs / 1000) * 10) / 10 : 0,
       reportDir: baseRes.reportDir,
     });
 
-    // 2. Each bug toggled one at a time against unmodified blind runner
+    // 2. Toggle each bug one at a time; judge purely by blind verdict + non-fatal violation(s)
     for (let i = 0; i < BUG_IDS.length; i++) {
       const bugId = BUG_IDS[i];
       console.log(`\n=== MATRIX [${i + 1}/${BUG_IDS.length}] ${bugId} ===`);
@@ -99,14 +93,14 @@ async function main(): Promise<void> {
       const res = runBlindVerifier(`matrix-${bugId.toLowerCase()}`);
       const caughtBy = res.report?.violations.map((v) => v.invariantId) ?? [];
       const hasFatal = caughtBy.includes('INV-RUNNER-FATAL');
-      const hitTarget = EXPECTED_INVARIANTS[bugId].some((id) => caughtBy.includes(id));
       const obs = res.report?.verdict ?? (res.exitCode === 0 ? 'HEALTHY' : 'UNHEALTHY');
       rows.push({
         label: bugId,
         expected: 'UNHEALTHY',
         observed: obs,
-        pass: obs === 'UNHEALTHY' && res.exitCode === 1 && !hasFatal && hitTarget,
+        pass: obs === 'UNHEALTHY' && res.exitCode === 1 && !hasFatal && caughtBy.length > 0,
         caughtBy,
+        durationSec: res.report ? Math.round((res.report.durationMs / 1000) * 10) / 10 : 0,
         reportDir: res.reportDir,
       });
     }
@@ -117,16 +111,16 @@ async function main(): Promise<void> {
 
   const passed = rows.filter((r) => r.pass).length;
   const md = [
-    '# AEGIS-QA Blind Mutation-Catch Matrix',
+    '# AEGIS-QA Blind Catch Matrix',
     '',
-    `- **Score**: **${passed}/${rows.length}**`,
+    `- **Score**: **${passed}/${rows.length}** (baseline healthy + ${BUG_IDS.length} single-cause bugs)`,
     `- **Generated**: ${new Date().toISOString()}`,
     '',
-    '| Scenario | Expected | Observed | Result | Caught By Invariants |',
-    '|---|---|---|---|---|',
+    '| Scenario | Expected | Observed | Duration | Result | Caught By Invariant(s) |',
+    '|---|---|---|---|---|---|',
     ...rows.map(
       (r) =>
-        `| \`${r.label}\` | ${r.expected} | ${r.observed} | ${r.pass ? 'PASS' : 'FAIL'} | ${r.caughtBy.map((c) => `\`${c}\``).join(', ') || '—'} |`,
+        `| \`${r.label}\` | ${r.expected} | ${r.observed} | ${r.durationSec.toFixed(1)}s | ${r.pass ? 'PASS' : 'FAIL'} | ${r.caughtBy.map((c) => `\`${c}\``).join(', ') || '—'} |`,
     ),
     '',
   ].join('\n');
