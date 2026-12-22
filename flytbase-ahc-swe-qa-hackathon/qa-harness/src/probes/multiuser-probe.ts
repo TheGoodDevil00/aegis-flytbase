@@ -8,6 +8,15 @@ import {
 } from './telemetry-probe.js';
 import { runVideoProbes } from './video-probe.js';
 
+async function dismissSitrepIfOpen(page: Page): Promise<void> {
+  const modal = page.locator('[data-testid="sitrep-modal"]');
+  const visible = await modal.isVisible().catch(() => false);
+  if (visible) {
+    await modal.locator('button:has-text("Enter situation room")').click().catch(() => undefined);
+    await modal.waitFor({ state: 'hidden', timeout: 3000 }).catch(() => undefined);
+  }
+}
+
 export async function runMultiUserAndRoomProbes(browser: Browser, ctx: ProbeContext): Promise<{ ownerPage: Page; incidentId: string }> {
   const ownerContext = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const fireContext = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true });
@@ -29,6 +38,8 @@ export async function runMultiUserAndRoomProbes(browser: Browser, ctx: ProbeCont
   await ownerPage.click('[data-testid="incident-create-submit"]');
   await ownerPage.waitForURL(/\/incidents\/inc-/);
   await ownerPage.waitForSelector('[data-testid="dynamic-telemetry-section"]', { timeout: 15_000 });
+  await ownerPage.waitForTimeout(300);
+  await dismissSitrepIfOpen(ownerPage);
   await waitForCesiumSettled(ownerPage, 20_000);
 
   const incidentId = ownerPage.url().split('/incidents/')[1]?.split('?')[0] ?? '';
@@ -53,6 +64,7 @@ export async function runMultiUserAndRoomProbes(browser: Browser, ctx: ProbeCont
   ]).catch(() => undefined);
   await firePage.waitForURL(/\/incidents\/inc-/, { timeout: 15_000 }).catch(() => undefined);
   await ownerPage.waitForTimeout(1500);
+  await dismissSitrepIfOpen(firePage);
 
   const raoCount = await ownerPage.locator('[data-testid="roster-panel"]').evaluate((el) => {
     const items = Array.from(el.querySelectorAll('[data-testid^="roster-item-"]'));
@@ -108,6 +120,7 @@ export async function runMultiUserAndRoomProbes(browser: Browser, ctx: ProbeCont
   await medicPage.click('[data-testid="join-submit-btn"]');
   await medicPage.waitForURL(/\/incidents\/inc-/);
   await ownerPage.waitForTimeout(1000);
+  await dismissSitrepIfOpen(medicPage);
 
   const fireSession = await firePage.evaluate((incId) => {
     const raw = sessionStorage.getItem(`aegis:session:${incId}`);
