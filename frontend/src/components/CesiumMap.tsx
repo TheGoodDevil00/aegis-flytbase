@@ -209,7 +209,57 @@ function setBillboardImageIfChanged(
   }
 }
 
-function dockIcon(online: boolean, selected: boolean): string {
+function dockIcon(online: boolean, selected: boolean): HTMLCanvasElement | string {
+  const key = `dock:${online ? 1 : 0}:${selected ? 1 : 0}`;
+  const cached = iconCache.get(key);
+  if (cached) return cached;
+  if (typeof document !== 'undefined') {
+    const canvas = document.createElement('canvas');
+    canvas.width = 88;
+    canvas.height = 88;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.scale(2, 2);
+      const accent = online ? '#01A299' : '#71717A';
+      const bg = selected ? '#1A2438' : '#E6E6E6';
+      const stroke = selected ? '#6D8AD3' : accent;
+      ctx.beginPath();
+      ctx.arc(22, 22, 19.25, 0, Math.PI * 2);
+      ctx.fillStyle = bg;
+      ctx.fill();
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = selected ? 2.5 : 1.5;
+      ctx.stroke();
+      // Isometric dock base cube
+      ctx.fillStyle = accent;
+      ctx.beginPath();
+      ctx.moveTo(22, 11);
+      ctx.lineTo(32, 16);
+      ctx.lineTo(22, 21);
+      ctx.lineTo(12, 16);
+      ctx.closePath();
+      ctx.fill();
+      ctx.globalAlpha = 0.85;
+      ctx.beginPath();
+      ctx.moveTo(12, 18);
+      ctx.lineTo(21, 22.5);
+      ctx.lineTo(21, 32.5);
+      ctx.lineTo(12, 28);
+      ctx.closePath();
+      ctx.fill();
+      ctx.globalAlpha = 0.65;
+      ctx.beginPath();
+      ctx.moveTo(32, 18);
+      ctx.lineTo(23, 22.5);
+      ctx.lineTo(23, 32.5);
+      ctx.lineTo(32, 28);
+      ctx.closePath();
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      iconCache.set(key, canvas);
+      return canvas;
+    }
+  }
   if (online) return selected ? DOCK_ICON.onlineSelected : DOCK_ICON.onlineUnselected;
   return selected ? DOCK_ICON.offlineSelected : DOCK_ICON.offlineUnselected;
 }
