@@ -108,13 +108,45 @@ const PIN_CATEGORY_COLOR: Record<string, string> = {
   general: '#e5e7eb',
 };
 
-const iconCache = new Map<string, string>();
+const iconCache = new Map<string, HTMLCanvasElement | string>();
 
-function participantIconUri(role: AgencyRole, offline: boolean, stationary: boolean): string {
+function participantIconUri(role: AgencyRole, offline: boolean, stationary: boolean): HTMLCanvasElement | string {
   const key = `p:${role}:${offline ? 1 : 0}:${stationary ? 1 : 0}`;
   const cached = iconCache.get(key);
   if (cached) return cached;
   const fill = offline ? '#52525b' : AGENCY_HEX[role];
+  if (typeof document !== 'undefined') {
+    const canvas = document.createElement('canvas');
+    canvas.width = 80;
+    canvas.height = 80;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.scale(2, 2);
+      if (stationary) {
+        ctx.beginPath();
+        ctx.arc(20, 20, 18, 0, Math.PI * 2);
+        ctx.strokeStyle = '#fdb022';
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+      }
+      ctx.beginPath();
+      ctx.arc(20, 20, 13, 0, Math.PI * 2);
+      ctx.fillStyle = fill;
+      ctx.fill();
+      ctx.strokeStyle = '#111113';
+      ctx.lineWidth = 2;
+      if (offline) ctx.setLineDash([3, 2]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '700 10px Inter, system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(AGENCY_CODE[role], 20, 20.5);
+      iconCache.set(key, canvas);
+      return canvas;
+    }
+  }
   const ring = stationary ? '<circle cx="20" cy="20" r="18" fill="none" stroke="#fdb022" stroke-width="2.5"/>' : '';
   const dash = offline ? 'stroke-dasharray="3 2"' : '';
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40">
@@ -127,10 +159,37 @@ function participantIconUri(role: AgencyRole, offline: boolean, stationary: bool
   return uri;
 }
 
-function pinIconUri(color: string): string {
+function pinIconUri(color: string): HTMLCanvasElement | string {
   const key = `pin:${color}`;
   const cached = iconCache.get(key);
   if (cached) return cached;
+  if (typeof document !== 'undefined') {
+    const canvas = document.createElement('canvas');
+    canvas.width = 64;
+    canvas.height = 80;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.scale(2, 2);
+      ctx.beginPath();
+      ctx.moveTo(16, 2);
+      ctx.bezierCurveTo(8.8, 2, 3, 7.8, 3, 15);
+      ctx.bezierCurveTo(3, 24.5, 16, 38, 16, 38);
+      ctx.bezierCurveTo(16, 38, 29, 24.5, 29, 15);
+      ctx.bezierCurveTo(29, 7.8, 23.2, 2, 16, 2);
+      ctx.closePath();
+      ctx.fillStyle = color;
+      ctx.fill();
+      ctx.strokeStyle = '#111113';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(16, 15, 5, 0, Math.PI * 2);
+      ctx.fillStyle = '#111113';
+      ctx.fill();
+      iconCache.set(key, canvas);
+      return canvas;
+    }
+  }
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="40" viewBox="0 0 32 40">
     <path d="M16 2C8.8 2 3 7.8 3 15c0 9.5 13 23 13 23s13-13.5 13-23C29 7.8 23.2 2 16 2z" fill="${color}" stroke="#111113" stroke-width="2"/>
     <circle cx="16" cy="15" r="5" fill="#111113"/>
@@ -166,9 +225,9 @@ function createImageryProvider(kind: MapTiles): Cesium.UrlTemplateImageryProvide
 }
 
 async function applyTerrain(viewer: Cesium.Viewer, kind: MapTerrain, onTerrainReady?: () => void): Promise<void> {
-  if (kind !== 'world') return;
+  if (kind !== 'world' || !config.ionToken) return;
   try {
-    if (config.ionToken) Cesium.Ion.defaultAccessToken = config.ionToken;
+    Cesium.Ion.defaultAccessToken = config.ionToken;
     const terrain = await Cesium.createWorldTerrainAsync();
     if (viewer.isDestroyed()) return;
     viewer.scene.terrainProvider = terrain;

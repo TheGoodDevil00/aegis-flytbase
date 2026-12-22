@@ -138,7 +138,8 @@ async function main(): Promise<void> {
     });
     page.on('console', (msg) => {
       if (msg.type() !== 'error') return;
-      const text = msg.text();
+      const locUrl = msg.location()?.url ?? '';
+      const text = locUrl ? `${msg.text()} [${locUrl}]` : msg.text();
       if (!isExpectedConsoleError(text, activeWindowSet())) {
         runtimeErrors.push({
           label,

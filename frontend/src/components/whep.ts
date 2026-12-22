@@ -89,13 +89,18 @@ export function playWhep(url: string, video: HTMLVideoElement, onState: (s: Whep
       activeAbort.abort();
       activeAbort = null;
     }
-    if (sessionUrl) {
-      const target = sessionUrl;
-      sessionUrl = null;
-      void fetch(target, { method: 'DELETE' }).catch(() => undefined);
-    }
-    pc?.close();
+    const peer = pc;
     pc = null;
+    const target = sessionUrl;
+    sessionUrl = null;
+    if (target && peer && (peer.connectionState === 'connected' || peer.connectionState === 'connecting')) {
+      // Send WHEP DELETE before closing DTLS so MediaMTX doesn't tear down the session first and return 404.
+      void fetch(target, { method: 'DELETE' })
+        .catch(() => undefined)
+        .finally(() => peer.close());
+    } else {
+      peer?.close();
+    }
   };
 
   const scheduleRetry = () => {

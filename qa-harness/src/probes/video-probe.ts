@@ -239,11 +239,25 @@ export async function runVideoProbes(page: Page, ctx: ProbeContext): Promise<voi
   const hasDrone2 = (await page.locator('[data-testid="device-row-drone-2"]').count()) > 0;
   if (hasDrone2) {
     await page.click('[data-testid="device-row-drone-2"]');
+    const prevTrackId = sample1.streamTrackId;
     await waitForCondition(async () => {
-      const s = await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness');
-      const header = (await page.locator('.video-tile .video-header').textContent().catch(() => '')) ?? '';
-      return header.toLowerCase().includes('drone 2') && s === 'live';
-    }, 8_000, 300);
+      return page.evaluate((oldTrackId) => {
+        const pill = document.querySelector('[data-testid="video-freshness-pill"]');
+        const header = document.querySelector('.video-tile .video-header')?.textContent ?? '';
+        const el = document.querySelector('[data-testid="video-player"]');
+        if (!(el instanceof HTMLVideoElement)) return false;
+        const src = el.srcObject;
+        const tracks = src instanceof MediaStream ? src.getVideoTracks() : [];
+        const curTrackId = tracks.length > 0 ? tracks[0].id : null;
+        const trackSwitched = !oldTrackId || (curTrackId !== null && curTrackId !== oldTrackId);
+        return (
+          header.toLowerCase().includes('drone 2') &&
+          pill?.getAttribute('data-freshness') === 'live' &&
+          el.videoWidth > 0 &&
+          trackSwitched
+        );
+      }, prevTrackId);
+    }, 10_000, 300);
 
     const sample2 = await sampleVideoPerception(page, 1200);
     const headerSwitched = sample2.headerText.toLowerCase().includes('drone 2');

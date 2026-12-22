@@ -56,6 +56,8 @@ export function useVideoHealth(
       return;
     }
 
+    setHealth({ freshness: 'delayed', detail: 'Connecting', fps: 0, width: 0, height: 0, lastFramePaintedAt: null });
+
     const recordFrames = (count: number) => {
       const t = Date.now();
       lastFramePaintedAtRef.current = t;
