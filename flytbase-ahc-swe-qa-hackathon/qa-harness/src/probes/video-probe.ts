@@ -2,13 +2,15 @@ import type { Page } from 'playwright';
 import { safeScreenshot, type ProbeContext, type VideoPerceptionSample } from '../types.js';
 
 export async function sampleVideoPerception(page: Page, durationMs = 2200): Promise<VideoPerceptionSample> {
-  return page.evaluate(async (ms) => {
+  return page.evaluate(`(async () => {
+    const ms = ${JSON.stringify(durationMs)};
     const el = document.querySelector('[data-testid="video-player"]');
     const pill = document.querySelector('[data-testid="video-freshness-pill"]');
-    const tile = el?.closest('.video-tile');
-    const headerText = tile?.querySelector('.video-header')?.textContent?.trim() ?? '';
-    const freshnessPillText = pill?.textContent?.trim() ?? '';
-    const freshnessState = pill?.getAttribute('data-freshness') ?? 'unknown';
+    const tile = el ? el.closest('.video-tile') : null;
+    const headerEl = tile ? tile.querySelector('.video-header') : null;
+    const headerText = headerEl && headerEl.textContent ? headerEl.textContent.trim() : '';
+    const freshnessPillText = pill && pill.textContent ? pill.textContent.trim() : '';
+    const freshnessState = (pill && pill.getAttribute('data-freshness')) || 'unknown';
 
     if (!(el instanceof HTMLVideoElement)) {
       return {
@@ -20,10 +22,10 @@ export async function sampleVideoPerception(page: Page, durationMs = 2200): Prom
         meanPixelDelta: 0,
         dHashStart: '',
         dHashEnd: '',
-        meanRgbStart: [0, 0, 0] as [number, number, number],
-        meanRgbEnd: [0, 0, 0] as [number, number, number],
+        meanRgbStart: [0, 0, 0],
+        meanRgbEnd: [0, 0, 0],
         streamTrackId: null,
-        streamUrlAttr: el?.getAttribute('data-stream-url') ?? null,
+        streamUrlAttr: el ? el.getAttribute('data-stream-url') : null,
         headerText,
         freshnessPillText,
         freshnessState,
@@ -35,9 +37,9 @@ export async function sampleVideoPerception(page: Page, durationMs = 2200): Prom
     canvas.height = 36;
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
 
-    const capture = () => {
+    function capture() {
       if (!ctx || el.videoWidth === 0 || el.videoHeight === 0) {
-        return { data: new Uint8ClampedArray(64 * 36 * 4), hash: '', rgb: [0, 0, 0] as [number, number, number] };
+        return { data: new Uint8ClampedArray(64 * 36 * 4), hash: '', rgb: [0, 0, 0] };
       }
       try {
         ctx.drawImage(el, 0, 0, 64, 36);
@@ -51,7 +53,6 @@ export async function sampleVideoPerception(page: Page, durationMs = 2200): Prom
           g += img[i + 1];
           b += img[i + 2];
         }
-        // Simple 64-bit dHash from 9x8 downsampled luminance
         let hash = '';
         for (let row = 0; row < 8; row++) {
           for (let col = 0; col < 8; col++) {
@@ -65,19 +66,21 @@ export async function sampleVideoPerception(page: Page, durationMs = 2200): Prom
             hash += l1 > l2 ? '1' : '0';
           }
         }
-        return { data: img, hash, rgb: [r / pixels, g / pixels, b / pixels] as [number, number, number] };
+        return { data: img, hash, rgb: [r / pixels, g / pixels, b / pixels] };
       } catch {
-        return { data: new Uint8ClampedArray(64 * 36 * 4), hash: '', rgb: [0, 0, 0] as [number, number, number] };
+        return { data: new Uint8ClampedArray(64 * 36 * 4), hash: '', rgb: [0, 0, 0] };
       }
-    };
+    }
 
-    const startQuality = (el as HTMLVideoElement & { getVideoPlaybackQuality?: () => { totalVideoFrames?: number } }).getVideoPlaybackQuality?.()?.totalVideoFrames ?? 0;
+    const qStart = el.getVideoPlaybackQuality ? el.getVideoPlaybackQuality() : null;
+    const startQuality = (qStart && qStart.totalVideoFrames) || 0;
     const startTime = el.currentTime;
     const startCap = capture();
 
     await new Promise((r) => setTimeout(r, ms));
 
-    const endQuality = (el as HTMLVideoElement & { getVideoPlaybackQuality?: () => { totalVideoFrames?: number } }).getVideoPlaybackQuality?.()?.totalVideoFrames ?? 0;
+    const qEnd = el.getVideoPlaybackQuality ? el.getVideoPlaybackQuality() : null;
+    const endQuality = (qEnd && qEnd.totalVideoFrames) || 0;
     const endTime = el.currentTime;
     const endCap = capture();
 
@@ -93,8 +96,9 @@ export async function sampleVideoPerception(page: Page, durationMs = 2200): Prom
     const meanPixelDelta = Math.round((deltaSum / (64 * 36 * 3)) * 100) / 100;
     const paintedFrames = frameDiff > 0 ? frameDiff : timeMoved && meanPixelDelta > 0.1 ? Math.round((ms / 1000) * 10) : 0;
 
-    const src = el.srcObject as MediaStream | null;
-    const streamTrackId = src?.getVideoTracks?.()[0]?.id ?? null;
+    const src = el.srcObject;
+    const vTracks = src && src.getVideoTracks ? src.getVideoTracks() : [];
+    const streamTrackId = vTracks.length > 0 ? vTracks[0].id : null;
 
     return {
       enabled: true,
@@ -113,7 +117,7 @@ export async function sampleVideoPerception(page: Page, durationMs = 2200): Prom
       freshnessPillText,
       freshnessState,
     };
-  }, durationMs);
+  })()`) as Promise<VideoPerceptionSample>;
 }
 
 function rgbDistance(a: [number, number, number], b: [number, number, number]): number {
