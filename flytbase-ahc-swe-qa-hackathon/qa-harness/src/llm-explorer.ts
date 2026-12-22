@@ -1,6 +1,6 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { QaReport, SymbolicGuiSnapshot } from './types.js';
+import type { QaReport } from './types.js';
 
 const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
@@ -10,22 +10,35 @@ interface TriageResult {
   invariantId: string;
   classification: 'strong_catch' | 'needs_review' | 'likely_flake';
   rationale: string;
+  followUp: string;
 }
 
-function summarizeReportToSymbols(report: QaReport): {
+export function buildCompactSnapshot(report: QaReport): {
   verdict: string;
   checks: string;
-  violations: Array<{ id: string; level: number; category: string; expected: string; observed: string }>;
+  durationSec: number;
+  violations: Array<{
+    id: string;
+    level: number;
+    category: string;
+    expected: string;
+    observed: string;
+    hasScreenshot: boolean;
+    evidenceKeys: string[];
+  }>;
 } {
   return {
     verdict: report.verdict,
     checks: `${report.checksPassed}/${report.checksRun}`,
+    durationSec: Math.round((report.durationMs / 1000) * 10) / 10,
     violations: report.violations.map((v) => ({
       id: v.invariantId,
       level: v.level,
       category: v.category,
       expected: v.expected,
       observed: v.observed,
+      hasScreenshot: Boolean(v.screenshotPath),
+      evidenceKeys: v.evidence ? Object.keys(v.evidence) : [],
     })),
   };
 }
@@ -51,9 +64,12 @@ async function callLlm(prompt: string): Promise<string | null> {
 
   if (GEMINI_API_KEY) {
     const model = process.env.GEMINI_MODEL ?? 'gemini-2.5-flash';
-    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_API_KEY}`, {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: {
+        'content-type': 'application/json',
+        'x-goog-api-key': GEMINI_API_KEY,
+      },
       body: JSON.stringify({
         contents: [{ parts: [{ text: prompt }] }],
         generationConfig: { temperature: 0.1 },
@@ -69,59 +85,63 @@ async function callLlm(prompt: string): Promise<string | null> {
 
 function deterministicFallbackTriage(report: QaReport): TriageResult[] {
   return report.violations.map((v) => {
-    const deterministicIds = new Set([
-      'INV-L1-UNIQUE-JOIN',
-      'INV-L1-HONEST-ACK',
-      'INV-L2-CESIUM-PROJECTION',
-      'INV-VID-DRONE-SWITCH',
-      'INV-VID-FREEZE-HONESTY',
-      'INV-TELEM-DEVICE-BINDING',
-      'INV-L3-SPATIAL-CONVERGENCE',
-      'INV-L3-OFFLINE-RECOVERY',
-      'INV-L3-AUDIT-INTEGRITY',
-    ]);
+    const hasStructuredMismatch = Boolean(v.expected && v.observed && v.expected !== v.observed);
+    const hasArtifact = Boolean(v.screenshotPath || (v.evidence && Object.keys(v.evidence).length > 0));
+    const isRunnerError = /fatal|timeout|unreachable/i.test(v.summary);
+
+    const classification: TriageResult['classification'] = isRunnerError
+      ? 'likely_flake'
+      : hasStructuredMismatch && hasArtifact
+        ? 'strong_catch'
+        : 'needs_review';
+
+    const rationale = isRunnerError
+      ? `Execution or timing error recorded on L${v.level} (${v.category}): "${v.observed.slice(0, 140)}".`
+      : hasStructuredMismatch
+        ? `L${v.level} symbolic mismatch in ${v.category}: observed "${v.observed.slice(0, 140)}" vs expected "${v.expected.slice(0, 140)}".`
+        : 'Incomplete structured comparison; inspect raw report evidence.';
+
+    const followUp = v.screenshotPath
+      ? `Inspect ${v.screenshotPath} and re-run target ${v.category.toLowerCase()} scenario after fix.`
+      : `Re-run verifier with targeted logging around L${v.level} ${v.category.toLowerCase()} step.`;
+
     return {
       invariantId: v.invariantId,
-      classification: deterministicIds.has(v.invariantId) ? 'strong_catch' : 'needs_review',
-      rationale: deterministicIds.has(v.invariantId)
-        ? `Deterministic perceptual/symbolic invariant mismatch: observed "${v.observed}" vs expected "${v.expected}".`
-        : 'Requires manual inspection against target environment timing.',
+      classification,
+      rationale,
+      followUp,
     };
   });
-}
-
-export function buildCompactSnapshot(snapshot: SymbolicGuiSnapshot): string {
-  return JSON.stringify(snapshot);
 }
 
 async function main(): Promise<void> {
   const reportPath = join(REPORT_DIR, 'report.json');
   const report = JSON.parse(readFileSync(reportPath, 'utf8')) as QaReport;
-  const symbolic = summarizeReportToSymbols(report);
+  const symbolic = buildCompactSnapshot(report);
 
   let triageText: string | null = null;
   if (report.violations.length > 0 && (OPENROUTER_API_KEY || GEMINI_API_KEY)) {
     const prompt = [
-      'You are triaging failures from a blind neurosymbolic E2E QA harness on a live drone incident dashboard.',
-      'For each violation below, classify it as strong_catch, needs_review, or likely_flake, and propose 1 concise exploratory follow-up action.',
-      'Symbolic report:',
+      'You are acting as a Symbolic Failure Triage & Follow-Up Hypothesis Generator for a blind E2E QA harness on a live drone incident dashboard.',
+      'For each violation below, classify it as strong_catch, needs_review, or likely_flake, and propose 1 concise follow-up hypothesis.',
+      'Compact symbolic payload:',
       JSON.stringify(symbolic, null, 2),
     ].join('\n\n');
     triageText = await callLlm(prompt);
   }
 
   const out = triageText
-    ? `# Neurosymbolic Triage & Exploration Notes\n\n${triageText}\n`
+    ? `# Symbolic Failure Triage & Follow-Up Hypothesis Generator\n\n${triageText}\n`
     : [
-        '# Neurosymbolic Triage & Exploration Notes (Deterministic Mode)',
+        '# Symbolic Failure Triage & Follow-Up Hypothesis Generator (Deterministic Mode)',
         '',
         ...(report.violations.length === 0
-          ? ['No violations detected in baseline run.']
+          ? ['No violations detected in report.']
           : deterministicFallbackTriage(report).map(
-              (t) => `- \`${t.invariantId}\` (**${t.classification}**): ${t.rationale}`,
+              (t) => `- \`${t.invariantId}\` (**${t.classification}**): ${t.rationale} Follow-up: ${t.followUp}`,
             )),
         '',
-        '_Set OPENROUTER_API_KEY or GEMINI_API_KEY to enable LLM-assisted exploratory test generation._',
+        '_Set OPENROUTER_API_KEY or GEMINI_API_KEY to enable LLM-assisted failure triage and follow-up hypotheses._',
         '',
       ].join('\n');
 

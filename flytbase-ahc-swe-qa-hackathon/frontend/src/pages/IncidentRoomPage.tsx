@@ -98,11 +98,28 @@ export function IncidentRoomPage() {
   const [pendingFrame, setPendingFrame] = useState<{ dataUrl: string; deviceId: string } | null>(null);
   const [requestedCommsTab, setRequestedCommsTab] = useState<{ tab: 'messages' | 'observations' | 'requests'; seq: number } | null>(null);
   const [dismissedDataSaverHint, setDismissedDataSaverHint] = useState(false);
+  const [pendingSitrep, setPendingSitrep] = useState<SitRepDigest | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
 
   const autoSitrepShownRef = useRef(false);
   const wasConnectedRef = useRef(false);
 
   const isFieldMode = viewModeOverride === 'field' || (viewModeOverride === 'auto' && isNarrow);
+  const isFieldModeRef = useRef(isFieldMode);
+  isFieldModeRef.current = isFieldMode;
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (showInvite) setShowInvite(false);
+      else if (showHandover) setShowHandover(false);
+      else if (showEndConfirm) setShowEndConfirm(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [showInvite, showHandover, showEndConfirm]);
+
   const highLagDetected = useMemo(() => {
     for (const perDevice of Object.values(telemetryMeta)) {
       for (const m of Object.values(perDevice)) {
@@ -133,15 +150,27 @@ export function IncidentRoomPage() {
         store.hydrateFromBundle(bundle);
         setDevices(bundle.devices);
 
-        // Auto-open Situation brief for late joiners
+        // Auto-open Situation brief for late joiners on desktop when no unacked urgent order is waiting.
+        // In field mode or when urgent orders are unacknowledged, surface a non-blocking pill instead.
         const ageMs = Date.now() - bundle.incident.startedAt;
+        const hasUnackedUrgent = bundle.messages.some(
+          (m) =>
+            m.priority === 'urgent_order' &&
+            m.sender.id !== bundle.selfParticipantId &&
+            (!bundle.selfParticipantId || !m.ackedBy.includes(bundle.selfParticipantId)),
+        );
         if (!autoSitrepShownRef.current && (ageMs > 20_000 || bundle.recentEvents.length > 3)) {
           autoSitrepShownRef.current = true;
           apiFetch<SitRepDigest>(`/api/incidents/${encodeURIComponent(incidentId)}/sitrep`, {
             token: saved.participantToken,
           })
             .then((digest) => {
-              if (mounted) store.setSitrep(digest);
+              if (!mounted) return;
+              if (isFieldModeRef.current || hasUnackedUrgent) {
+                setPendingSitrep(digest);
+              } else {
+                store.setSitrep(digest);
+              }
             })
             .catch(() => undefined);
         }
@@ -156,7 +185,7 @@ export function IncidentRoomPage() {
     const unsubStatus = socketClient.onStatus((s) => {
       const connected = s === 'connected';
       setViewerConnected(connected);
-      if (connected && wasConnectedRef.current) {
+      if (connected && (wasConnectedRef.current || useIncidentStore.getState().outbox.length > 0)) {
         void useIncidentStore.getState().flushOutboxAndSync();
       }
       if (connected) wasConnectedRef.current = true;
@@ -257,26 +286,42 @@ export function IncidentRoomPage() {
   };
 
   const handleEndIncident = async () => {
-    if (!session || !incident) return;
-    const authToken = session.ownerToken ?? session.participantToken;
-    const res = await apiFetch<{ incident: IncidentStateBundle['incident']; reviewToken: string }>(
-      `/api/incidents/${encodeURIComponent(incident.id)}/close`,
-      { method: 'POST', token: authToken },
-    );
-    setShowEndConfirm(false);
-    useIncidentStore.getState().markClosed(res.incident);
-    navigate(`/review/${incident.id}?token=${encodeURIComponent(res.reviewToken)}`);
+    if (!session || !incident || actionBusy) return;
+    setActionBusy(true);
+    setActionError(null);
+    try {
+      const authToken = session.ownerToken ?? session.participantToken;
+      const res = await apiFetch<{ incident: IncidentStateBundle['incident']; reviewToken: string }>(
+        `/api/incidents/${encodeURIComponent(incident.id)}/close`,
+        { method: 'POST', token: authToken },
+      );
+      setShowEndConfirm(false);
+      useIncidentStore.getState().markClosed(res.incident);
+      navigate(`/review/${incident.id}?token=${encodeURIComponent(res.reviewToken)}`);
+    } catch (err) {
+      setActionError((err as Error).message || 'Could not end incident');
+    } finally {
+      setActionBusy(false);
+    }
   };
 
   const handleHandover = async (targetParticipantId: string) => {
-    if (!session || !incident) return;
-    const authToken = session.ownerToken ?? session.participantToken;
-    await apiFetch(`/api/incidents/${encodeURIComponent(incident.id)}/handover`, {
-      method: 'POST',
-      token: authToken,
-      body: { targetParticipantId },
-    });
-    setShowHandover(false);
+    if (!session || !incident || actionBusy) return;
+    setActionBusy(true);
+    setActionError(null);
+    try {
+      const authToken = session.ownerToken ?? session.participantToken;
+      await apiFetch(`/api/incidents/${encodeURIComponent(incident.id)}/handover`, {
+        method: 'POST',
+        token: authToken,
+        body: { targetParticipantId },
+      });
+      setShowHandover(false);
+    } catch (err) {
+      setActionError((err as Error).message || 'Could not transfer lead');
+    } finally {
+      setActionBusy(false);
+    }
   };
 
   const handleFocusContext = useCallback((ref: ContextRef) => {
@@ -284,12 +329,17 @@ export function IncidentRoomPage() {
     if (ref.deviceId) useTelemetryStore.getState().select(ref.deviceId);
   }, []);
 
-  const latestUrgentOrder = useMemo(() => {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].priority === 'urgent_order') return messages[i];
+  const urgentOrdersInfo = useMemo(() => {
+    const allUrgent = messages.filter((m) => m.priority === 'urgent_order');
+    const unackedForSelf = allUrgent.filter(
+      (m) => m.sender.id !== selfParticipantId && (!selfParticipantId || !m.ackedBy.includes(selfParticipantId)),
+    );
+    // Display oldest unacknowledged order first so a second order never hides an unacked first order.
+    if (unackedForSelf.length > 0) {
+      return { order: unackedForSelf[0], unackedCount: unackedForSelf.length };
     }
-    return null;
-  }, [messages]);
+    return { order: allUrgent.length > 0 ? allUrgent[allUrgent.length - 1] : null, unackedCount: 0 };
+  }, [messages, selfParticipantId]);
 
   const joinUrl =
     typeof window !== 'undefined' && session?.joinToken
@@ -343,6 +393,8 @@ export function IncidentRoomPage() {
     { mode: 'pin', label: 'Mark hazard or point', icon: <IconMapPin size={14} /> },
     { mode: 'no_go_line', label: 'Draw no-go line', icon: <IconSlashLine size={14} /> },
     { mode: 'hazard_zone', label: 'Draw zone', icon: <IconPolygon size={14} /> },
+    { mode: 'search_sector', label: 'Search sector', icon: <IconPolygon size={14} /> },
+    { mode: 'staging_point', label: 'Staging point', icon: <IconMapPin size={14} /> },
     { mode: 'set_my_position', label: 'Set my position', icon: <IconRadio size={14} /> },
     { mode: 'request_drone', label: 'Request drone view', icon: <IconDrone size={14} /> },
   ];
@@ -364,14 +416,16 @@ export function IncidentRoomPage() {
           type="text"
           className="field-input"
           placeholder="Label (for example: North boundary)"
+          data-testid="map-draft-label"
           value={draftLabel}
           onChange={(e) => setDraftLabel(e.target.value)}
         />
         {(mapTool.mode === 'hazard_zone' || mapTool.mode === 'search_sector') && activeZones.length > 0 && (
           <select
             className="field-select"
+            data-testid="map-draft-supersede"
             value={mapTool.supersedesId ?? ''}
-            onChange={(e) => useIncidentStore.getState().setMapToolMode(mapTool.mode, e.target.value || undefined)}
+            onChange={(e) => useIncidentStore.getState().setSupersedesId(e.target.value || undefined)}
           >
             <option value="">Create new boundary</option>
             {activeZones.map((z) => (
@@ -391,12 +445,18 @@ export function IncidentRoomPage() {
           </select>
         )}
         <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+          {mapTool.draftPoints.length > 0 && (
+            <button type="button" className="btn btn-small" onClick={() => useIncidentStore.getState().popDraftPoint()}>
+              Undo point
+            </button>
+          )}
           <button type="button" className="btn btn-small" onClick={() => useIncidentStore.getState().setMapToolMode('select')}>
             Cancel
           </button>
           <button
             type="button"
             className="btn btn-primary btn-small"
+            data-testid="map-draft-save"
             disabled={mapTool.draftPoints.length < minPoints || !draftLabel.trim()}
             onClick={() => void saveDraftAnnotation()}
           >
@@ -436,6 +496,37 @@ export function IncidentRoomPage() {
       </div>
     ) : null;
 
+  const catchupPill =
+    pendingSitrep && !sitrep ? (
+      <div
+        style={{
+          padding: '6px 12px',
+          background: 'var(--bg-level-2)',
+          borderBottom: '1px solid var(--outline-primary)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 8,
+          fontSize: 12,
+        }}
+      >
+        <button
+          type="button"
+          className="topbar-btn"
+          style={{ minHeight: 36 }}
+          onClick={() => {
+            useIncidentStore.getState().setSitrep(pendingSitrep);
+            setPendingSitrep(null);
+          }}
+        >
+          Catch-up brief available
+        </button>
+        <button type="button" className="btn-ghost" onClick={() => setPendingSitrep(null)} aria-label="Dismiss catch-up brief">
+          Dismiss
+        </button>
+      </div>
+    ) : null;
+
   const commsElement = (
     <CommsPanel
       messages={messages}
@@ -446,6 +537,7 @@ export function IncidentRoomPage() {
       queuedMessageIds={queuedMessageIds}
       incidentLocation={incident.location}
       isOwner={isOwner}
+      fieldMode={isFieldMode}
       directTarget={directTarget}
       pendingFrameData={pendingFrame}
       onClearPendingFrame={() => setPendingFrame(null)}
@@ -464,7 +556,14 @@ export function IncidentRoomPage() {
       <SitRepModal digest={sitrep} onClose={() => useIncidentStore.getState().setSitrep(null)} />
 
       {showInvite && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true">
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowInvite(false);
+          }}
+        >
           <div className="modal-card">
             <div className="modal-header">
               <h3>Invite external responders</h3>
@@ -508,7 +607,14 @@ export function IncidentRoomPage() {
       )}
 
       {showHandover && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true">
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowHandover(false);
+          }}
+        >
           <div className="modal-card">
             <div className="modal-header">
               <h3>Transfer incident lead</h3>
@@ -516,11 +622,19 @@ export function IncidentRoomPage() {
                 <IconX size={16} />
               </button>
             </div>
+            {actionError && <div style={{ color: 'var(--error-50)', fontSize: 12 }}>{actionError}</div>}
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               {participants
                 .filter((p) => p.leftAt === null && p.id !== selfParticipantId)
                 .map((p) => (
-                  <button key={p.id} type="button" className="choice-pill" style={{ justifyContent: 'space-between' }} onClick={() => void handleHandover(p.id)}>
+                  <button
+                    key={p.id}
+                    type="button"
+                    disabled={actionBusy}
+                    className="choice-pill"
+                    style={{ justifyContent: 'space-between' }}
+                    onClick={() => void handleHandover(p.id)}
+                  >
                     <span>{p.name}</span>
                     <span className="muted">{p.connected ? 'Online' : 'Offline'}</span>
                   </button>
@@ -531,7 +645,14 @@ export function IncidentRoomPage() {
       )}
 
       {showEndConfirm && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true">
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowEndConfirm(false);
+          }}
+        >
           <div className="modal-card">
             <div className="modal-header">
               <h3>End live incident for all external participants</h3>
@@ -542,12 +663,19 @@ export function IncidentRoomPage() {
             <div className="muted" style={{ fontSize: 13 }}>
               Ending the incident revokes external live links and locks the timeline into a read-only post-incident record.
             </div>
+            {actionError && <div style={{ color: 'var(--error-50)', fontSize: 12 }}>{actionError}</div>}
             <div className="modal-actions">
               <button type="button" className="btn" onClick={() => setShowEndConfirm(false)}>
                 Cancel
               </button>
-              <button type="button" className="btn btn-danger" data-testid={TESTIDS.endIncidentConfirmBtn} onClick={() => void handleEndIncident()}>
-                End incident
+              <button
+                type="button"
+                disabled={actionBusy}
+                className="btn btn-danger"
+                data-testid={TESTIDS.endIncidentConfirmBtn}
+                onClick={() => void handleEndIncident()}
+              >
+                {actionBusy ? 'Ending…' : 'End incident'}
               </button>
             </div>
           </div>
@@ -573,12 +701,19 @@ export function IncidentRoomPage() {
           onToggleLowBandwidth={() => useIncidentStore.getState().setLowBandwidthMode(!lowBandwidthMode)}
           onOpenSitrep={openSitrep}
           onOpenInvite={() => setShowInvite(true)}
-          onOpenHandover={() => setShowHandover(true)}
-          onOpenEndConfirm={() => setShowEndConfirm(true)}
+          onOpenHandover={() => {
+            setActionError(null);
+            setShowHandover(true);
+          }}
+          onOpenEndConfirm={() => {
+            setActionError(null);
+            setShowEndConfirm(true);
+          }}
           compact
         />
 
         {dataSaverHint}
+        {catchupPill}
 
         {!viewerConnected && (
           <div style={{ padding: '4px 12px', background: 'var(--bg-level-2)', borderBottom: '1px solid var(--outline-primary)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -587,9 +722,10 @@ export function IncidentRoomPage() {
           </div>
         )}
 
-        {latestUrgentOrder && (
+        {urgentOrdersInfo.order && (
           <FlashOrderBanner
-            order={latestUrgentOrder}
+            order={urgentOrdersInfo.order}
+            unackedCount={urgentOrdersInfo.unackedCount}
             participants={participants}
             selfParticipantId={selfParticipantId}
             onAck={(msgId) => void useIncidentStore.getState().ackMessage(msgId)}
@@ -639,52 +775,54 @@ export function IncidentRoomPage() {
           )}
         </div>
 
-        <div className="field-macro-strip">
-          <button
-            type="button"
-            className="field-macro-btn"
-            onClick={() => {
-              useIncidentStore.getState().setMobileActiveTab('map');
-              useIncidentStore.getState().setMapToolMode('pin');
-            }}
-          >
-            <IconShieldAlert size={16} />
-            <span>Mark hazard</span>
-          </button>
-          <button
-            type="button"
-            className="field-macro-btn"
-            onClick={() => {
-              useIncidentStore.getState().setMobileActiveTab('map');
-              useIncidentStore.getState().setMapToolMode('request_drone');
-            }}
-          >
-            <IconDrone size={16} />
-            <span>Ask drone</span>
-          </button>
-          <button
-            type="button"
-            className="field-macro-btn"
-            onClick={() => {
-              setRequestedCommsTab({ tab: 'observations', seq: Date.now() });
-              useIncidentStore.getState().setMobileActiveTab('comms');
-            }}
-          >
-            <IconCameraCapture size={16} />
-            <span>Share photo</span>
-          </button>
-          <button
-            type="button"
-            className="field-macro-btn"
-            onClick={() => {
-              useIncidentStore.getState().setMobileActiveTab('map');
-              useIncidentStore.getState().setMapToolMode('set_my_position');
-            }}
-          >
-            <IconCrosshair size={16} />
-            <span>My position</span>
-          </button>
-        </div>
+        {mobileActiveTab === 'map' && (
+          <div className="field-macro-strip">
+            <button
+              type="button"
+              className="field-macro-btn"
+              onClick={() => {
+                useIncidentStore.getState().setMobileActiveTab('map');
+                useIncidentStore.getState().setMapToolMode('pin');
+              }}
+            >
+              <IconShieldAlert size={16} />
+              <span>Mark hazard</span>
+            </button>
+            <button
+              type="button"
+              className="field-macro-btn"
+              onClick={() => {
+                useIncidentStore.getState().setMobileActiveTab('map');
+                useIncidentStore.getState().setMapToolMode('request_drone');
+              }}
+            >
+              <IconDrone size={16} />
+              <span>Ask drone</span>
+            </button>
+            <button
+              type="button"
+              className="field-macro-btn"
+              onClick={() => {
+                setRequestedCommsTab({ tab: 'observations', seq: Date.now() });
+                useIncidentStore.getState().setMobileActiveTab('comms');
+              }}
+            >
+              <IconCameraCapture size={16} />
+              <span>Share photo</span>
+            </button>
+            <button
+              type="button"
+              className="field-macro-btn"
+              onClick={() => {
+                useIncidentStore.getState().setMobileActiveTab('map');
+                useIncidentStore.getState().setMapToolMode('set_my_position');
+              }}
+            >
+              <IconCrosshair size={16} />
+              <span>My position</span>
+            </button>
+          </div>
+        )}
 
         <nav className="field-bottom-nav" aria-label="Incident tabs">
           {(
@@ -728,15 +866,23 @@ export function IncidentRoomPage() {
         onToggleLowBandwidth={() => useIncidentStore.getState().setLowBandwidthMode(!lowBandwidthMode)}
         onOpenSitrep={openSitrep}
         onOpenInvite={() => setShowInvite(true)}
-        onOpenHandover={() => setShowHandover(true)}
-        onOpenEndConfirm={() => setShowEndConfirm(true)}
+        onOpenHandover={() => {
+          setActionError(null);
+          setShowHandover(true);
+        }}
+        onOpenEndConfirm={() => {
+          setActionError(null);
+          setShowEndConfirm(true);
+        }}
       />
 
       {dataSaverHint}
+      {catchupPill}
 
-      {latestUrgentOrder && (
+      {urgentOrdersInfo.order && (
         <FlashOrderBanner
-          order={latestUrgentOrder}
+          order={urgentOrdersInfo.order}
+          unackedCount={urgentOrdersInfo.unackedCount}
           participants={participants}
           selfParticipantId={selfParticipantId}
           onAck={(msgId) => void useIncidentStore.getState().ackMessage(msgId)}
@@ -768,6 +914,7 @@ export function IncidentRoomPage() {
                   <button
                     key={t.mode}
                     type="button"
+                    data-testid={`map-tool-${t.mode}`}
                     className={`map-tool-btn ${mapTool.mode === t.mode ? 'active' : ''}`}
                     onClick={() => useIncidentStore.getState().setMapToolMode(t.mode)}
                   >

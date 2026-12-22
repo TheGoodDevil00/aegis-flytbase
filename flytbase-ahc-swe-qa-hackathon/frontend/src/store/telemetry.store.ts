@@ -84,6 +84,32 @@ export interface TelemetryState {
 }
 
 const staleClosureHeldIds = new Set<string>();
+const clockSkewBaselines = new Map<string, { minOffsetMs: number; samples: number }>();
+
+function computeRelativeLagMs(deviceId: string, receivedAt: number, sourceTimestamp: number | null): number {
+  if (sourceTimestamp === null) return 0;
+  const rawOffset = receivedAt - sourceTimestamp;
+  const prev = clockSkewBaselines.get(deviceId);
+  if (!prev) {
+    clockSkewBaselines.set(deviceId, { minOffsetMs: rawOffset, samples: 1 });
+    return Math.max(0, rawOffset);
+  }
+  const minOffsetMs = rawOffset < prev.minOffsetMs ? rawOffset : prev.minOffsetMs;
+  if (prev.samples < 5 || rawOffset < prev.minOffsetMs) {
+    clockSkewBaselines.set(deviceId, { minOffsetMs, samples: prev.samples + 1 });
+  }
+  // Compensate only for positive clock skew (phone clock ahead of server) or negative clock skew baseline.
+  const baseline = Math.min(prev.minOffsetMs, minOffsetMs);
+  return Math.max(0, rawOffset - baseline);
+}
+
+function normalizeDynamicObject(payload: unknown): Record<string, unknown> | null {
+  if (payload === null || payload === undefined) return null;
+  if (typeof payload === 'object' && !Array.isArray(payload)) {
+    return payload as Record<string, unknown>;
+  }
+  return { value: payload };
+}
 
 export const useTelemetryStore = create<TelemetryState>((set, get) => ({
   devices: [],
@@ -152,7 +178,21 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
 
     const receivedAt = Date.now();
     const sourceTimestamp = extractSourceTimestamp(payload);
-    const lagMs = sourceTimestamp !== null ? Math.max(0, receivedAt - sourceTimestamp) : 0;
+    const existingMeta = get().meta[deviceId]?.[attribute];
+
+    if (
+      !staleClosureBug &&
+      sourceTimestamp !== null &&
+      existingMeta?.sourceTimestamp !== null &&
+      existingMeta?.sourceTimestamp !== undefined &&
+      sourceTimestamp < existingMeta.sourceTimestamp &&
+      existingMeta.sourceTimestamp - sourceTimestamp < 30_000
+    ) {
+      return;
+    }
+
+    const lagMs = computeRelativeLagMs(deviceId, receivedAt, sourceTimestamp);
+    const dynObj = normalizeDynamicObject(payload);
 
     set((s) => {
       const holdBlocked =
@@ -170,13 +210,13 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
         data: { ...s.data, [deviceId]: next },
         meta: { ...s.meta, [deviceId]: nextMeta },
       };
-      if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+      if (dynObj) {
         const prevDyn = s.dynamicData[deviceId] ?? {};
         patch.dynamicData = {
           ...s.dynamicData,
           [deviceId]: {
             ...prevDyn,
-            [attribute]: payload as Record<string, unknown>,
+            [attribute]: dynObj,
           },
         };
       }
@@ -211,7 +251,8 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
       return;
     }
 
-    const lagMs = sourceTimestamp !== null ? Math.max(0, receivedAt - sourceTimestamp) : 0;
+    const lagMs = computeRelativeLagMs(deviceId, receivedAt, sourceTimestamp);
+    const dynObj = normalizeDynamicObject(payload);
 
     set((s) => {
       const nextMeta = {
@@ -220,9 +261,7 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
       };
       const nextDynamic = {
         ...(s.dynamicData[deviceId] ?? {}),
-        ...(payload && typeof payload === 'object' && !Array.isArray(payload)
-          ? { [attribute]: payload as Record<string, unknown> }
-          : {}),
+        ...(dynObj ? { [attribute]: dynObj } : {}),
       };
       const nextState: Partial<TelemetryState> = {
         meta: { ...s.meta, [deviceId]: nextMeta },
@@ -242,33 +281,35 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
         nextState.data = { ...s.data, [bleedTarget]: bled };
       }
 
-      return nextState;
-    });
-
-    if (KNOWN_ATTRS.has(attribute)) {
-      if (attribute === 'alerts') {
-        get().pushAlert(deviceId, payload as AlertPayload);
-      } else {
-        set((s) => {
+      if (KNOWN_ATTRS.has(attribute)) {
+        if (attribute === 'alerts') {
+          const entry: RigAlert = { ...(payload as AlertPayload), deviceId, id: `a-${++alertSeq}` };
+          const alerts = [...s.alerts, entry];
+          nextState.alerts = alerts.length > MAX_ALERTS ? alerts.slice(-MAX_ALERTS) : alerts;
+        } else {
           const holdBlocked =
             staleClosureBug &&
             staleClosureHeldIds.has(deviceId) &&
             (attribute === 'global_position' || attribute === 'flight_status' || attribute === 'battery');
-          if (holdBlocked) return {};
-          const nextData: DeviceData = { ...(s.data[deviceId] ?? {}), [attribute]: payload };
-          const patch: Partial<TelemetryState> = {
-            data: { ...s.data, [deviceId]: nextData },
-          };
-          if (attribute === 'global_position') {
-            const p = (payload as GlobalPositionPayload).position;
-            const prev = s.track[deviceId] ?? [];
-            const appended = [...prev, [p.longitude, p.latitude, p.elevation] as TrackPoint];
-            patch.track = { ...s.track, [deviceId]: appended.length > MAX_TRACK ? appended.slice(-MAX_TRACK) : appended };
+          if (!holdBlocked) {
+            const baseData = nextState.data ?? s.data;
+            const nextData: DeviceData = { ...(baseData[deviceId] ?? {}), [attribute]: payload };
+            nextState.data = { ...baseData, [deviceId]: nextData };
+            if (attribute === 'global_position') {
+              const p = (payload as GlobalPositionPayload).position;
+              const prev = s.track[deviceId] ?? [];
+              const appended = [...prev, [p.longitude, p.latitude, p.elevation] as TrackPoint];
+              nextState.track = {
+                ...s.track,
+                [deviceId]: appended.length > MAX_TRACK ? appended.slice(-MAX_TRACK) : appended,
+              };
+            }
           }
-          return patch;
-        });
+        }
       }
-    }
+
+      return nextState;
+    });
   },
 
   pushAlert(deviceId, alert) {
@@ -284,6 +325,8 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
   },
 
   reset() {
+    staleClosureHeldIds.clear();
+    clockSkewBaselines.clear();
     set({
       devices: [],
       selectedDeviceId: null,

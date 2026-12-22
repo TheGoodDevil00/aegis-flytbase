@@ -81,11 +81,12 @@ export function controlRouter(sim: SimClient, video: VideoController, faults: Fa
     }
   });
 
-  r.delete('/fault', async (_req, res) => res.json({ faults: await faults.clear() }));
-  r.delete('/fault/:kind', async (req, res) => {
+  r.delete('/fault', (_req, res) => proxy(res, async () => ({ faults: await faults.clear() })));
+  r.delete('/fault/:kind', (req, res) => {
     const kind = req.params.kind as FaultKind;
     if (!FAULT_KINDS.includes(kind)) return res.status(400).json({ error: 'unknown fault kind' });
-    res.json({ faults: await faults.clear(kind, typeof req.query.deviceId === 'string' ? req.query.deviceId : undefined) });
+    const deviceId = typeof req.query.deviceId === 'string' ? req.query.deviceId : undefined;
+    return proxy(res, async () => ({ faults: await faults.clear(kind, deviceId) }));
   });
 
   r.post('/custom-telemetry', (req, res) => {

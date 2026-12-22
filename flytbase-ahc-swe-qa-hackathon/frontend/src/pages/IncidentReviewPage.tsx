@@ -13,7 +13,7 @@ type FilterKey = 'all' | 'orders' | 'spatial' | 'comms' | 'drones' | 'people';
 
 const FILTER_MAP: Record<FilterKey, AuditEventType[] | null> = {
   all: null,
-  orders: ['message.acknowledged'],
+  orders: ['message.sent', 'message.acknowledged'],
   spatial: ['annotation.created', 'annotation.superseded', 'annotation.resolved', 'observation.shared'],
   comms: ['message.sent', 'observation.shared'],
   drones: ['drone.state_changed', 'drone.alert', 'drone_request.created', 'drone_request.updated'],
@@ -30,6 +30,7 @@ export function IncidentReviewPage() {
   const [speed, setSpeed] = useState<1 | 4 | 10>(1);
   const [filter, setFilter] = useState<FilterKey>('all');
   const [search, setSearch] = useState('');
+  const [sidebarView, setSidebarView] = useState<'timeline' | 'observations'>('timeline');
 
   useEffect(() => {
     const queryToken = searchParams.get('token');
@@ -75,6 +76,18 @@ export function IncidentReviewPage() {
     return best;
   }, [bundle, scrubTime]);
 
+  const droneTracksAtScrub = useMemo(() => {
+    const out: Record<string, Array<{ latitude: number; longitude: number; height: number }>> = {};
+    if (!bundle) return out;
+    for (const kf of bundle.keyframes) {
+      if (kf.timestamp > scrubTime) break;
+      for (const [dId, snap] of Object.entries(kf.drones)) {
+        (out[dId] ||= []).push({ latitude: snap.lat, longitude: snap.lon, height: snap.height });
+      }
+    }
+    return out;
+  }, [bundle, scrubTime]);
+
   const visibleAnnotations = useMemo(() => {
     if (!bundle) return [];
     const supersededAtScrub = new Set(
@@ -97,10 +110,12 @@ export function IncidentReviewPage() {
     const allowed = FILTER_MAP[filter];
     const q = search.trim().toLowerCase();
     return bundle.timeline.filter((evt) => {
-      if (allowed && !allowed.includes(evt.type)) {
-        if (!(filter === 'orders' && evt.type === 'message.sent' && evt.payload.priority === 'urgent_order')) {
-          return false;
-        }
+      if (filter === 'orders') {
+        const isOrderSent = evt.type === 'message.sent' && evt.payload.priority === 'urgent_order';
+        const isOrderAck = evt.type === 'message.acknowledged';
+        if (!isOrderSent && !isOrderAck) return false;
+      } else if (allowed && !allowed.includes(evt.type)) {
+        return false;
       }
       if (q && !evt.summary.toLowerCase().includes(q) && !evt.actor.name.toLowerCase().includes(q)) {
         return false;
@@ -109,13 +124,61 @@ export function IncidentReviewPage() {
     });
   }, [bundle, filter, search]);
 
+  const urgentOrdersSummary = useMemo(() => {
+    if (!bundle) return { total: 0, totalAcks: 0 };
+    const orders = bundle.messages.filter((m) => m.priority === 'urgent_order');
+    const totalAcks = orders.reduce((acc, m) => acc + m.ackedBy.length, 0);
+    return { total: orders.length, totalAcks };
+  }, [bundle]);
+
   const exportReport = () => {
     if (!bundle) return;
-    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+    const sanitized = {
+      ...bundle,
+      observations: bundle.observations.map(({ mediaDataUrl, ...rest }) => ({
+        ...rest,
+        hasMedia: Boolean(mediaDataUrl),
+        mediaBytesApprox: mediaDataUrl ? mediaDataUrl.length : 0,
+      })),
+    };
+    const blob = new Blob([JSON.stringify(sanitized, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = `incident-${bundle.incident.id}-report.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const exportMarkdownBrief = () => {
+    if (!bundle) return;
+    const durationSec = Math.max(0, Math.floor((endTs - startTs) / 1000));
+    const lines = [
+      `# After-Action Brief: ${bundle.incident.title}`,
+      '',
+      `- **Incident ID:** ${bundle.incident.id}`,
+      `- **Severity:** ${bundle.incident.severity}`,
+      `- **Started:** ${new Date(startTs).toISOString()}`,
+      `- **Ended:** ${bundle.incident.endedAt ? new Date(bundle.incident.endedAt).toISOString() : 'Active'}`,
+      `- **Duration:** ${formatElapsedHms(durationSec)}`,
+      `- **Participants:** ${bundle.participants.length}`,
+      `- **Urgent Orders:** ${urgentOrdersSummary.total} (${urgentOrdersSummary.totalAcks} acknowledgements)`,
+      `- **Observations:** ${bundle.observations.length}`,
+      '',
+      '## Participants',
+      ...bundle.participants.map((p) => `- ${p.name} (${p.role})${p.isOwner ? ' — Lead' : ''}`),
+      '',
+      '## Timeline',
+      ...bundle.timeline.map(
+        (evt) => `- [#${evt.seq}] ${new Date(evt.timestamp).toISOString()} — **${evt.actor.name}**: ${evt.summary}`,
+      ),
+      '',
+    ];
+    const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `incident-${bundle.incident.id}-brief.md`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -142,6 +205,8 @@ export function IncidentReviewPage() {
     );
   }
 
+  const durationSec = Math.max(0, Math.floor((endTs - startTs) / 1000));
+
   return (
     <div className="review-shell" data-testid={TESTIDS.reviewPage}>
       <header className="incident-topbar">
@@ -156,11 +221,43 @@ export function IncidentReviewPage() {
           </span>
         </div>
         <div className="topbar-right">
+          <button type="button" className="topbar-btn" onClick={exportMarkdownBrief}>
+            Export Markdown brief
+          </button>
           <button type="button" className="topbar-btn" data-testid={TESTIDS.reviewExportBtn} onClick={exportReport}>
             Export incident report
           </button>
         </div>
       </header>
+
+      <div
+        style={{
+          padding: '8px 16px',
+          background: 'var(--bg-level-1)',
+          borderBottom: '1px solid var(--outline-primary)',
+          display: 'flex',
+          flexWrap: 'wrap',
+          gap: 16,
+          fontSize: 12,
+          color: 'var(--text-2)',
+        }}
+      >
+        <span>
+          Start <strong className="mono" style={{ color: 'var(--text-1)' }}>{new Date(startTs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</strong>
+        </span>
+        <span>
+          End <strong className="mono" style={{ color: 'var(--text-1)' }}>{bundle.incident.endedAt ? new Date(bundle.incident.endedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '—'}</strong>
+        </span>
+        <span>
+          Duration <strong className="mono" style={{ color: 'var(--text-1)' }}>{formatElapsedHms(durationSec)}</strong>
+        </span>
+        <span>
+          Participants <strong className="mono" style={{ color: 'var(--text-1)' }}>{bundle.participants.length}</strong>
+        </span>
+        <span>
+          Urgent orders <strong className="mono" style={{ color: 'var(--text-1)' }}>{urgentOrdersSummary.total}</strong> ({urgentOrdersSummary.totalAcks} acks)
+        </span>
+      </div>
 
       <div className="review-main">
         <div className="review-map-wrap">
@@ -170,64 +267,107 @@ export function IncidentReviewPage() {
               overrideKeyframe={nearestKeyframe}
               overrideAnnotations={visibleAnnotations}
               overrideParticipants={bundle.participants}
+              overrideDroneTracks={droneTracksAtScrub}
             />
           </Suspense>
         </div>
 
         <aside className="review-sidebar">
-          <div style={{ padding: 10, borderBottom: '1px solid var(--outline-primary)', display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <input
-              type="text"
-              className="field-input"
-              placeholder="Search timeline"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-            <div className="chip-grid" style={{ gap: 4 }}>
-              {(
-                [
-                  { id: 'all', label: 'All' },
-                  { id: 'orders', label: 'Orders & acks' },
-                  { id: 'spatial', label: 'Spatial' },
-                  { id: 'comms', label: 'Messages' },
-                  { id: 'drones', label: 'Drones' },
-                  { id: 'people', label: 'People' },
-                ] as const
-              ).map((chip) => (
-                <button
-                  key={chip.id}
-                  type="button"
-                  className={`choice-pill ${filter === chip.id ? 'active' : ''}`}
-                  style={{ minHeight: 28, padding: '2px 8px', fontSize: 11 }}
-                  onClick={() => setFilter(chip.id)}
-                >
-                  {chip.label}
-                </button>
-              ))}
-            </div>
+          <div className="comms-tabs" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={sidebarView === 'timeline'}
+              className={`comms-tab ${sidebarView === 'timeline' ? 'active' : ''}`}
+              onClick={() => setSidebarView('timeline')}
+            >
+              Timeline ({bundle.timeline.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={sidebarView === 'observations'}
+              className={`comms-tab ${sidebarView === 'observations' ? 'active' : ''}`}
+              onClick={() => setSidebarView('observations')}
+            >
+              Observations ({bundle.observations.length})
+            </button>
           </div>
 
-          <div className="review-timeline" data-testid={TESTIDS.reviewTimelineList}>
-            {filteredTimeline.map((evt) => (
-              <div
-                key={evt.id}
-                className={`timeline-row ${evt.timestamp > scrubTime ? 'future' : ''}`}
-                data-seq={evt.seq}
-                data-event-type={evt.type}
-                data-actor={evt.actor.name}
-                style={{ cursor: 'pointer' }}
-                onClick={() => setScrubTime(evt.timestamp)}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--text-2)', marginBottom: 2 }}>
-                  <span className="mono">
-                    #{evt.seq} · {new Date(evt.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
-                  </span>
-                  <span>{evt.actor.name}</span>
+          {sidebarView === 'timeline' ? (
+            <>
+              <div style={{ padding: 10, borderBottom: '1px solid var(--outline-primary)', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <input
+                  type="text"
+                  className="field-input"
+                  placeholder="Search timeline"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                />
+                <div className="chip-grid" style={{ gap: 4 }}>
+                  {(
+                    [
+                      { id: 'all', label: 'All' },
+                      { id: 'orders', label: 'Orders & acks' },
+                      { id: 'spatial', label: 'Spatial' },
+                      { id: 'comms', label: 'Messages' },
+                      { id: 'drones', label: 'Drones' },
+                      { id: 'people', label: 'People' },
+                    ] as const
+                  ).map((chip) => (
+                    <button
+                      key={chip.id}
+                      type="button"
+                      className={`choice-pill ${filter === chip.id ? 'active' : ''}`}
+                      style={{ minHeight: 28, padding: '2px 8px', fontSize: 11 }}
+                      onClick={() => setFilter(chip.id)}
+                    >
+                      {chip.label}
+                    </button>
+                  ))}
                 </div>
-                <div style={{ color: 'var(--text-1)' }}>{evt.summary}</div>
               </div>
-            ))}
-          </div>
+
+              <div className="review-timeline" data-testid={TESTIDS.reviewTimelineList}>
+                {filteredTimeline.map((evt) => (
+                  <div
+                    key={evt.id}
+                    className={`timeline-row ${evt.timestamp > scrubTime ? 'future' : ''}`}
+                    data-seq={evt.seq}
+                    data-event-type={evt.type}
+                    data-actor={evt.actor.name}
+                    style={{ cursor: 'pointer' }}
+                    onClick={() => setScrubTime(evt.timestamp)}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--text-2)', marginBottom: 2 }}>
+                      <span className="mono">
+                        #{evt.seq} · {new Date(evt.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                      </span>
+                      <span>{evt.actor.name}</span>
+                    </div>
+                    <div style={{ color: 'var(--text-1)' }}>{evt.summary}</div>
+                  </div>
+                ))}
+              </div>
+            </>
+          ) : (
+            <div className="review-timeline">
+              {bundle.observations.length === 0 && <div className="muted" style={{ fontSize: 12 }}>No field observations recorded</div>}
+              {bundle.observations.map((o) => (
+                <div key={o.id} className="obs-card">
+                  <div className="msg-head">
+                    <span className="msg-sender">{o.createdBy.name}</span>
+                    <span className="mono">{o.category}</span>
+                  </div>
+                  {o.mediaDataUrl && <img src={o.mediaDataUrl} alt={o.caption} className="obs-img" />}
+                  <div className="msg-text">{o.caption}</div>
+                  <div className="muted mono" style={{ fontSize: 11 }}>
+                    {new Date(o.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </aside>
       </div>
 
@@ -243,7 +383,7 @@ export function IncidentReviewPage() {
             </button>
           ))}
         </div>
-        <span className="mono muted" style={{ fontSize: 12 }}>
+        <span className="mono muted" style={{ fontSize: 12 }} data-testid="review-scrubber-time">
           {formatElapsedHms(Math.max(0, Math.floor((scrubTime - startTs) / 1000)))}
         </span>
         <input
@@ -256,7 +396,7 @@ export function IncidentReviewPage() {
           onChange={(e) => setScrubTime(Number(e.target.value))}
         />
         <span className="mono muted" style={{ fontSize: 12 }}>
-          {formatElapsedHms(Math.max(0, Math.floor((endTs - startTs) / 1000)))}
+          {formatElapsedHms(durationSec)}
         </span>
       </footer>
     </div>

@@ -77,9 +77,14 @@ export function createApp(opts: AppOptions) {
     onPatch: (incidentId, patch) => hub.emitIncidentPatch(incidentId, patch),
     onAuditEvent: (incidentId, event) => hub.emitIncidentAuditEvent(incidentId, event),
     onClosed: (incidentId, incident) => hub.emitIncidentClosed(incidentId, incident),
+    onParticipantLeft: (incidentId, participantId) => hub.disconnectParticipant(incidentId, participantId),
   });
   incidents.startWatchers();
   bugs.onChange((active) => hub.emitRuntimeFlags(active));
+  httpServer.on('close', () => {
+    incidents.stopWatchers();
+    hub.clearPendingDelays();
+  });
 
   const video = new VideoController({
     apiUrl: opts.videoApiUrl,
@@ -105,7 +110,10 @@ export function createApp(opts: AppOptions) {
   );
   app.use(express.json({ limit: '1mb' }));
   app.use((req, _res, next) => {
-    if (req.method !== 'GET') console.log(`[backend] ${req.method} ${req.path} from ${req.ip} ua=${(req.get('user-agent') ?? '').slice(0, 40)} ref=${req.get('referer') ?? '-'}`);
+    if (req.method !== 'GET') {
+      const ref = (req.get('referer') ?? '-').split('?')[0];
+      console.log(`[backend] ${req.method} ${req.path} from ${req.ip} ua=${(req.get('user-agent') ?? '').slice(0, 40)} ref=${ref}`);
+    }
     next();
   });
 
@@ -154,6 +162,17 @@ export function createApp(opts: AppOptions) {
   app.get('/dashboard', (_req, res) => res.sendFile(join(publicDir, 'dashboard.html')));
   app.use('/dashboard', express.static(publicDir));
   app.get('/', (_req, res) => res.redirect('/dashboard'));
+
+  app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const e = err as { type?: string; status?: number; message?: string };
+    if (e?.type === 'entity.parse.failed' || e?.status === 400) {
+      res.status(400).json({ error: 'invalid_json' });
+      return;
+    }
+    res.status(e?.status && e.status >= 400 && e.status < 600 ? e.status : 500).json({
+      error: e?.message ?? 'internal_error',
+    });
+  });
 
   return { app, httpServer, io: hub.io, publish: hub.publish, sim, video, retained, faults, bugs, incidents };
 }

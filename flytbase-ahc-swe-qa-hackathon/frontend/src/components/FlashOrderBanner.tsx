@@ -9,15 +9,17 @@ export interface FlashOrderBannerProps {
   selfParticipantId: string | null;
   onAck: (msgId: string) => void;
   mobile?: boolean;
+  unackedCount?: number;
 }
 
-export function FlashOrderBanner({ order, participants, selfParticipantId, onAck, mobile }: FlashOrderBannerProps) {
+export function FlashOrderBanner({ order, participants, selfParticipantId, onAck, mobile, unackedCount = 1 }: FlashOrderBannerProps) {
   const [expanded, setExpanded] = useState(false);
   const activeCrew = participants.filter((p) => p.leftAt === null);
   const eligible = activeCrew.filter((p) => p.id !== order.sender.id);
   const ackedCount = eligible.filter((p) => order.ackedBy.includes(p.id)).length;
   const selfAcked = selfParticipantId ? order.ackedBy.includes(selfParticipantId) : false;
   const isSender = selfParticipantId === order.sender.id;
+  const queueTag = unackedCount > 1 ? `1 of ${unackedCount} unacknowledged` : null;
 
   if (mobile && !isSender && !selfAcked) {
     return (
@@ -27,7 +29,9 @@ export function FlashOrderBanner({ order, participants, selfParticipantId, onAck
         data-testid={TESTIDS.flashOrderBanner}
         onClick={() => onAck(order.id)}
       >
-        <span data-testid={TESTIDS.flashOrderAckBtn}>Acknowledge: {order.text}</span>
+        <span data-testid={TESTIDS.flashOrderAckBtn}>
+          Acknowledge{queueTag ? ` (${queueTag})` : ''}: {order.text}
+        </span>
       </button>
     );
   }
@@ -40,6 +44,11 @@ export function FlashOrderBanner({ order, participants, selfParticipantId, onAck
         <div className="flash-banner-main">
           <IconShieldAlert size={16} />
           <span className="flash-banner-text">{order.text}</span>
+          {queueTag && (
+            <span className="pill" style={{ color: 'var(--error-50)', background: 'var(--error-container)' }}>
+              {queueTag}
+            </span>
+          )}
           <span className="flash-banner-meta">
             {order.sender.name} · {new Date(order.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
           </span>

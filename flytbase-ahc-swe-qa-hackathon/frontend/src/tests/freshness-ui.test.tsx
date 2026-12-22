@@ -1,7 +1,9 @@
-import { describe, expect, it } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, render, renderHook, screen } from '@testing-library/react';
+import { createRef } from 'react';
 import { evaluateFreshness, type FreshnessState } from '@cockpit/protocol';
 import { FreshnessPill } from '../components/FreshnessPill';
+import { useVideoHealth } from '../hooks/useVideoHealth';
 import { formatFreshnessDetail } from '../utils/freshness';
 
 describe('FreshnessPill and 5-state rendering', () => {
@@ -37,5 +39,110 @@ describe('FreshnessPill and 5-state rendering', () => {
         videoMetrics: { whepState: 'playing', lastFramePaintedAt: now - 3000, fps: 0, width: 1280 },
       }),
     ).toBe('stale');
+  });
+});
+
+describe('useVideoHealth lifecycle with fake timers', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-22T12:00:00Z'));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function makeMockVideo(initial: { width: number; height: number; totalFrames: number }) {
+    const state = { ...initial };
+    const el = document.createElement('video');
+    Object.defineProperty(el, 'videoWidth', { get: () => state.width, configurable: true });
+    Object.defineProperty(el, 'videoHeight', { get: () => state.height, configurable: true });
+    Object.defineProperty(el, 'getVideoPlaybackQuality', {
+      value: () => ({ totalVideoFrames: state.totalFrames, droppedVideoFrames: 0 }),
+      configurable: true,
+    });
+    const ref = createRef<HTMLVideoElement>();
+    (ref as { current: HTMLVideoElement | null }).current = el;
+    return { ref, state };
+  }
+
+  it('tracks live frame progression, freeze staleness, stutter, and degrade', () => {
+    const { ref, state } = makeMockVideo({ width: 1280, height: 720, totalFrames: 10 });
+    const { result } = renderHook(() => useVideoHealth(ref, true, 'playing', true, false, 'stream-1'));
+
+    // Seed baseline tick
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+
+    // Advance healthy ~16 fps
+    act(() => {
+      state.totalFrames += 8;
+      vi.advanceTimersByTime(500);
+    });
+    act(() => {
+      state.totalFrames += 8;
+      vi.advanceTimersByTime(500);
+    });
+    expect(result.current.freshness).toBe('live');
+
+    // Freeze frames for >= 2s -> stale
+    act(() => {
+      vi.advanceTimersByTime(2500);
+    });
+    expect(result.current.freshness).toBe('stale');
+
+    // Stutter ~3 fps -> delayed
+    act(() => {
+      state.totalFrames += 2;
+      vi.advanceTimersByTime(500);
+    });
+    act(() => {
+      state.totalFrames += 1;
+      vi.advanceTimersByTime(500);
+    });
+    act(() => {
+      state.totalFrames += 1;
+      vi.advanceTimersByTime(500);
+    });
+    expect(result.current.freshness).toBe('delayed');
+
+    // Degraded resolution 320x180 at high fps -> delayed
+    state.width = 320;
+    state.height = 180;
+    act(() => {
+      state.totalFrames += 15;
+      vi.advanceTimersByTime(500);
+    });
+    expect(result.current.freshness).toBe('delayed');
+  });
+
+  it('resets baseline when frame counter drops (500 -> 1) on stream switch', () => {
+    const { ref, state } = makeMockVideo({ width: 1280, height: 720, totalFrames: 500 });
+    const { result } = renderHook(() => useVideoHealth(ref, true, 'playing', true, false, 'stream-a'));
+
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    // Simulate counter reset to 1 then progressing
+    act(() => {
+      state.totalFrames = 1;
+      vi.advanceTimersByTime(500);
+    });
+    act(() => {
+      state.totalFrames = 12;
+      vi.advanceTimersByTime(500);
+    });
+    expect(result.current.freshness).toBe('live');
+  });
+
+  it('bypasses honesty checks when BUG-L2-FROZEN-LOOKS-LIVE flag is active', () => {
+    const { ref } = makeMockVideo({ width: 1280, height: 720, totalFrames: 10 });
+    const { result } = renderHook(() => useVideoHealth(ref, true, 'playing', true, true, 'stream-bug'));
+
+    act(() => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(result.current.freshness).toBe('live');
   });
 });

@@ -1,27 +1,54 @@
 import type { Page } from 'playwright';
 import { safeScreenshot, type ProbeContext } from '../types.js';
+import { waitForCondition } from './video-probe.js';
+
+async function fetchControlOk(url: string, init?: RequestInit): Promise<Response> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw new Error(`Control API ${init?.method ?? 'GET'} ${url} failed with HTTP ${res.status}: ${body.slice(0, 200)}`);
+  }
+  return res;
+}
 
 export async function assertDroneTelemetryBinding(page: Page, ctx: ProbeContext): Promise<void> {
   // Command drone-1 takeoff while drone-2 remains on standby
-  await fetch(`${ctx.apiUrl}/api/control/command`, {
+  await fetchControlOk(`${ctx.apiUrl}/api/control/command`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ deviceId: 'drone-1', type: 'takeoff' }),
   });
 
-  const deadline = Date.now() + 20_000;
-  let airborne = false;
-  while (Date.now() < deadline) {
-    const res = await fetch(`${ctx.apiUrl}/api/control/state`).then((r) => r.json()).catch(() => null);
-    if (res?.drones?.['drone-1']?.height >= 12) {
-      airborne = true;
-      break;
-    }
-    await page.waitForTimeout(600);
+  const airborne = await waitForCondition(async () => {
+    const res = await fetch(`${ctx.apiUrl}/api/control/state`);
+    if (!res.ok) return false;
+    const json = (await res.json()) as { drones?: Record<string, { height?: number }> };
+    return (json.drones?.['drone-1']?.height ?? 0) >= 12;
+  }, 20_000, 500);
+
+  if (!airborne) {
+    const shot = await safeScreenshot(page, ctx.reportDir, 'telemetry-takeoff-failed');
+    ctx.recordCheck(false, {
+      invariantId: 'INV-TELEM-DEVICE-BINDING',
+      level: 2,
+      category: 'Telemetry',
+      requirementIds: ['FR-3.1', 'FR-3.2'],
+      summary: 'Drone 1 failed to reach airborne altitude >= 12m after takeoff command',
+      expected: 'drone-1 height >= 12m within 20s',
+      observed: 'airborne=false',
+      reproSteps: ['POST /api/control/command takeoff for drone-1', 'Poll /api/control/state for 20s'],
+      screenshotPath: shot,
+    });
+    return;
   }
 
   await page.click('[data-testid="device-row-drone-1"]');
-  await page.waitForTimeout(800);
+  await waitForCondition(async () => {
+    const t = (await page.locator('[data-testid="telemetry-alt-rlt"]').textContent()) ?? '';
+    const v = parseFloat(t);
+    return Number.isFinite(v) && v >= 8;
+  }, 6_000, 250);
+
   const alt1Text = (await page.locator('[data-testid="telemetry-alt-rlt"]').textContent()) ?? '';
   const alt1 = parseFloat(alt1Text);
 
@@ -30,11 +57,11 @@ export async function assertDroneTelemetryBinding(page: Page, ctx: ProbeContext)
     await page.click('[data-testid="device-row-drone-2"]');
     await page.waitForTimeout(1400);
     const alt2Text = (await page.locator('[data-testid="telemetry-alt-rlt"]').textContent()) ?? '';
-    const status2Text = ((await page.locator('[data-testid="status-flight"]').textContent()) ?? '').trim();
+    const status2Text = ((await page.locator('[data-testid="status-flight"]').textContent()) ?? '').trim().toLowerCase();
     const alt2 = parseFloat(alt2Text);
 
-    const bleedDetected = airborne && ((Number.isFinite(alt2) && alt2 > 2) || status2Text !== 'standby');
-    if (bleedDetected || (airborne && (!Number.isFinite(alt1) || alt1 < 8))) {
+    const bleedDetected = (Number.isFinite(alt2) && alt2 > 2) || status2Text !== 'standby';
+    if (bleedDetected || !Number.isFinite(alt1) || alt1 < 8) {
       const shot = await safeScreenshot(page, ctx.reportDir, 'telemetry-device-bleed');
       ctx.recordCheck(false, {
         invariantId: 'INV-TELEM-DEVICE-BINDING',
@@ -54,11 +81,13 @@ export async function assertDroneTelemetryBinding(page: Page, ctx: ProbeContext)
     } else {
       ctx.recordCheck(true);
     }
+  } else {
+    ctx.recordCheck(Number.isFinite(alt1) && alt1 >= 8);
   }
 }
 
 export async function assertDynamicTelemetrySchema(page: Page, ctx: ProbeContext): Promise<void> {
-  await fetch(`${ctx.apiUrl}/api/control/custom-telemetry`, {
+  await fetchControlOk(`${ctx.apiUrl}/api/control/custom-telemetry`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
@@ -68,23 +97,26 @@ export async function assertDynamicTelemetrySchema(page: Page, ctx: ProbeContext
     }),
   });
 
-  await page.click('[data-testid="device-row-drone-1"]').catch(() => undefined);
-  await page.waitForTimeout(2500);
+  await page.click('[data-testid="device-row-drone-1"]');
+  const rendered = await waitForCondition(async () => {
+    const t = ((await page.locator('[data-testid="dynamic-telemetry-section"]').textContent()) ?? '').toLowerCase();
+    return (t.includes('gas') || t.includes('h2s')) && t.includes('14.2') && (t.includes('true') || t.includes('yes'));
+  }, 6_000, 250);
   const sectionText = (await page.locator('[data-testid="dynamic-telemetry-section"]').textContent()) ?? '';
 
-  if (!sectionText.includes('14.2')) {
+  if (!rendered) {
     const shot = await safeScreenshot(page, ctx.reportDir, 'telemetry-dynamic-missing');
     ctx.recordCheck(false, {
       invariantId: 'INV-TELEM-DYNAMIC-SCHEMA',
       level: 2,
       category: 'Telemetry',
       requirementIds: ['FR-3.3'],
-      summary: 'Dynamic custom telemetry attribute failed to render in UI',
-      expected: 'Extended fields section displays injected gas_sensor value 14.2',
-      observed: sectionText.slice(0, 200),
+      summary: 'Dynamic custom telemetry attribute failed to render label, number, and boolean in UI',
+      expected: 'Extended fields section displays gas/h2s label, numeric value 14.2, and boolean true/yes',
+      observed: sectionText.slice(0, 240),
       reproSteps: [
-        'POST /api/control/custom-telemetry for drone-1 gas_sensor.h2s_ppm=14.2',
-        'Wait 2.5s and inspect [data-testid="dynamic-telemetry-section"]',
+        'POST /api/control/custom-telemetry for drone-1 gas_sensor.{h2s_ppm: 14.2, plume_alert: true}',
+        'Inspect [data-testid="dynamic-telemetry-section"]',
       ],
       screenshotPath: shot,
     });
@@ -92,21 +124,24 @@ export async function assertDynamicTelemetrySchema(page: Page, ctx: ProbeContext
     ctx.recordCheck(true);
   }
 
-  await fetch(`${ctx.apiUrl}/api/control/custom-telemetry?deviceId=drone-1`, { method: 'DELETE' }).catch(() => undefined);
+  await fetchControlOk(`${ctx.apiUrl}/api/control/custom-telemetry?deviceId=drone-1`, { method: 'DELETE' });
 }
 
 export async function assertTelemetryDelayAndOfflineFreshness(page: Page, ctx: ProbeContext): Promise<void> {
-  await page.click('[data-testid="device-row-drone-1"]').catch(() => undefined);
+  await page.click('[data-testid="device-row-drone-1"]');
 
   // Delay fault
-  await fetch(`${ctx.apiUrl}/api/control/fault`, {
+  await fetchControlOk(`${ctx.apiUrl}/api/control/fault`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ kind: 'socket-delay', value: 2200 }),
   });
-  await page.waitForTimeout(3000);
+  const delayedHit = await waitForCondition(async () => {
+    const s = (await page.locator('[data-testid="telemetry-freshness-pill"]').getAttribute('data-freshness')) ?? '';
+    return s === 'delayed' || s === 'stale';
+  }, 6_000, 300);
   const delayedState = (await page.locator('[data-testid="telemetry-freshness-pill"]').getAttribute('data-freshness')) ?? '';
-  if (delayedState !== 'delayed' && delayedState !== 'stale') {
+  if (!delayedHit) {
     const shot = await safeScreenshot(page, ctx.reportDir, 'telemetry-delay-looks-live');
     ctx.recordCheck(false, {
       invariantId: 'INV-FRESH-NO-FALSE-LIVE',
@@ -115,39 +150,75 @@ export async function assertTelemetryDelayAndOfflineFreshness(page: Page, ctx: P
       requirementIds: ['NFR-8.1'],
       summary: 'Telemetry stayed Live despite 2.2s socket delay fault',
       expected: 'delayed or stale',
-      observed: delayedState,
-      reproSteps: ['Inject socket-delay 2200ms', 'Wait 3s', 'Inspect [data-testid="telemetry-freshness-pill"]'],
+      observed: delayedState || 'missing',
+      reproSteps: ['Inject socket-delay 2200ms', 'Inspect [data-testid="telemetry-freshness-pill"]'],
       screenshotPath: shot,
     });
   } else {
     ctx.recordCheck(true);
   }
-  await fetch(`${ctx.apiUrl}/api/control/fault`, { method: 'DELETE' }).catch(() => undefined);
+  await fetchControlOk(`${ctx.apiUrl}/api/control/fault`, { method: 'DELETE' });
+
+  // Verify recovery back to live after delay fault
+  await waitForCondition(async () => {
+    const s = await page.locator('[data-testid="telemetry-freshness-pill"]').getAttribute('data-freshness');
+    return s === 'live';
+  }, 8_000, 300);
 
   // Offline fault
-  await fetch(`${ctx.apiUrl}/api/control/fault`, {
+  await fetchControlOk(`${ctx.apiUrl}/api/control/fault`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ kind: 'sim-offline', seconds: 8 }),
+    body: JSON.stringify({ kind: 'sim-offline', seconds: 12 }),
   });
-  await page.waitForTimeout(6000);
+  const offlineHit = await waitForCondition(async () => {
+    const s = (await page.locator('[data-testid="telemetry-freshness-pill"]').getAttribute('data-freshness')) ?? '';
+    return s === 'stale' || s === 'disconnected';
+  }, 12_000, 300);
   const offlineState = (await page.locator('[data-testid="telemetry-freshness-pill"]').getAttribute('data-freshness')) ?? '';
-  if (offlineState === 'live') {
+  if (!offlineHit) {
     const shot = await safeScreenshot(page, ctx.reportDir, 'telemetry-offline-looks-live');
     ctx.recordCheck(false, {
       invariantId: 'INV-FRESH-NO-FALSE-LIVE',
       level: 2,
       category: 'Freshness',
       requirementIds: ['NFR-8.1'],
-      summary: 'Telemetry stayed Live during sim-offline fault',
+      summary: 'Telemetry did not degrade to stale/disconnected during sim-offline fault',
       expected: 'stale or disconnected',
-      observed: offlineState,
-      reproSteps: ['Inject sim-offline 8s', 'Wait 6s', 'Inspect [data-testid="telemetry-freshness-pill"]'],
+      observed: offlineState || 'missing',
+      reproSteps: ['Inject sim-offline 8s', 'Inspect [data-testid="telemetry-freshness-pill"]'],
       screenshotPath: shot,
     });
   } else {
     ctx.recordCheck(true);
   }
-  await fetch(`${ctx.apiUrl}/api/control/fault`, { method: 'DELETE' }).catch(() => undefined);
-  await page.waitForTimeout(2000);
+
+  await fetchControlOk(`${ctx.apiUrl}/api/control/fault`, { method: 'DELETE' });
+  const recovered = await waitForCondition(async () => {
+    const s = await page.locator('[data-testid="telemetry-freshness-pill"]').getAttribute('data-freshness');
+    return s === 'live';
+  }, 8_000, 300);
+  if (!recovered) {
+    const shot = await safeScreenshot(page, ctx.reportDir, 'telemetry-offline-recovery');
+    ctx.recordCheck(false, {
+      invariantId: 'INV-FRESH-NO-FALSE-LIVE',
+      level: 2,
+      category: 'Freshness',
+      requirementIds: ['NFR-8.1'],
+      summary: 'Telemetry failed to recover to Live within 8s after clearing sim-offline fault',
+      expected: 'live',
+      observed: (await page.locator('[data-testid="telemetry-freshness-pill"]').getAttribute('data-freshness')) ?? 'missing',
+      reproSteps: ['Clear sim-offline fault', 'Poll telemetry freshness pill for 8s'],
+      screenshotPath: shot,
+    });
+  } else {
+    ctx.recordCheck(true);
+  }
+
+  // Land drone-1 cleanly at end of telemetry probe
+  await fetchControlOk(`${ctx.apiUrl}/api/control/command`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ deviceId: 'drone-1', type: 'land' }),
+  });
 }

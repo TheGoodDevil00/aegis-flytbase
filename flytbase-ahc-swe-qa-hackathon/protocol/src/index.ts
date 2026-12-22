@@ -27,7 +27,7 @@ export const DRONE_ATTRIBUTES: DroneAttribute[] = [
 
 export const DOCK_ATTRIBUTES: DockAttribute[] = ['heartbeat', 'dock'];
 
-export function topic(orgId: string, deviceId: string, attribute: TelemetryAttribute): string {
+export function topic(orgId: string, deviceId: string, attribute: TelemetryAttribute | (string & {})): string {
   return `${orgId}/${deviceId}/telemetry/${attribute}`;
 }
 
@@ -39,7 +39,7 @@ export interface ParsedTopic {
 
 export function parseTopic(t: string): ParsedTopic | null {
   const parts = t.split('/');
-  if (parts.length !== 4 || parts[2] !== 'telemetry' || !parts[3]) return null;
+  if (parts.length !== 4 || parts[2] !== 'telemetry' || !parts[0] || !parts[1] || !parts[3]) return null;
   return { orgId: parts[0], deviceId: parts[1], attribute: parts[3] as TelemetryAttribute | (string & {}) };
 }
 
@@ -292,6 +292,9 @@ export function evaluateFreshness(input: FreshnessInput): FreshnessState {
     const frameAge = Math.max(0, input.now - vm.lastFramePaintedAt);
     if (frameAge >= FRESHNESS_THRESHOLDS.TELEMETRY_DISCONNECTED_MS) return 'disconnected';
     if (frameAge >= FRESHNESS_THRESHOLDS.VIDEO_FREEZE_STALE_MS) return 'stale';
+    if (vm.whepState === 'playing' && vm.width === 0 && vm.fps === 0 && frameAge >= 800) {
+      return 'delayed';
+    }
     if (
       (vm.fps > 0 && vm.fps < FRESHNESS_THRESHOLDS.VIDEO_MIN_HEALTHY_FPS) ||
       (vm.width > 0 && vm.width < FRESHNESS_THRESHOLDS.VIDEO_MIN_HEALTHY_WIDTH)
@@ -311,12 +314,10 @@ export function evaluateFreshness(input: FreshnessInput): FreshnessState {
   }
 
   // kind === 'telemetry'
+  const lagMs = typeof input.lastLagMs === 'number' && Number.isFinite(input.lastLagMs) ? Math.max(0, input.lastLagMs) : 0;
   if (age >= FRESHNESS_THRESHOLDS.TELEMETRY_DISCONNECTED_MS) return 'disconnected';
   if (age >= FRESHNESS_THRESHOLDS.TELEMETRY_STALE_MS) return 'stale';
-  if (
-    age >= FRESHNESS_THRESHOLDS.TELEMETRY_DELAY_GAP_MS ||
-    (input.lastLagMs !== undefined && input.lastLagMs >= FRESHNESS_THRESHOLDS.TELEMETRY_DELAY_LAG_MS)
-  ) {
+  if (age >= FRESHNESS_THRESHOLDS.TELEMETRY_DELAY_GAP_MS || lagMs >= FRESHNESS_THRESHOLDS.TELEMETRY_DELAY_LAG_MS) {
     return 'delayed';
   }
   return 'live';
@@ -497,7 +498,7 @@ export interface AuditEvent {
 
 export interface TrajectoryKeyframe {
   timestamp: number;
-  drones: Record<string, { lat: number; lon: number; height: number; yaw: number; battery: number; status: FlightStatus }>;
+  drones: Record<string, { lat: number; lon: number; height: number; yaw: number; battery: number | null; status: FlightStatus | 'unknown' }>;
   participants: Record<string, { lat: number; lon: number; connected: boolean }>;
 }
 
@@ -523,7 +524,7 @@ export interface SitRepDigest {
   disconnectedCount: number;
   activeUrgentOrders: IncidentMessage[];
   activeHazardsAndZones: SpatialAnnotation[];
-  airborneDrones: Array<{ id: string; name: string; status: FlightStatus; battery: number; height: number }>;
+  airborneDrones: Array<{ id: string; name: string; status: FlightStatus | 'unknown'; battery: number | null; height: number }>;
   keyMilestones: AuditEvent[];
 }
 
@@ -608,8 +609,8 @@ export const BUG_CATALOG: BugMetadata[] = [
     id: 'BUG-L2-MAP-COORD-SWAP',
     level: 2,
     category: 'Map and geospatial',
-    title: 'Swapped latitude/longitude on field spatial markers',
-    description: 'Map annotations swap latitude/longitude offset on render, drawing field hazards in the wrong location.',
+    title: 'Coordinate axis projection offset (~2.3 km drift on rendered annotations)',
+    description: 'Map annotations apply a coordinate axis projection offset (-0.015 deg lat, +0.015 deg lon, ~2.3 km drift) on render, drawing field hazards in the wrong location.',
   },
   {
     id: 'BUG-L2-VIDEO-SWITCH-STUCK',

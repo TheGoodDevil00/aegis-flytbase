@@ -12,14 +12,19 @@ export interface VideoTileProps {
   onCaptureFrame?: (dataUrl: string, deviceId: string) => void;
 }
 
+function escapeXml(str: string): string {
+  return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
 function makeFallbackSnapshot(deviceName: string): string {
+  const safeName = escapeXml(deviceName);
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360">
     <rect width="640" height="360" fill="#111113"/>
     <rect x="16" y="16" width="608" height="328" fill="none" stroke="#ffffff26" stroke-width="1"/>
-    <text x="320" y="172" text-anchor="middle" fill="#ffffffd6" font-family="ui-monospace,monospace" font-size="18">${deviceName} frame snapshot</text>
+    <text x="320" y="172" text-anchor="middle" fill="#ffffffd6" font-family="ui-monospace,monospace" font-size="18">${safeName} frame snapshot</text>
     <text x="320" y="200" text-anchor="middle" fill="#ffffff8a" font-family="ui-monospace,monospace" font-size="13">${new Date().toISOString()}</text>
   </svg>`;
-  return `data:image/svg+xml;base64,${btoa(svg)}`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
 export function VideoTile({ onCaptureFrame }: VideoTileProps = {}) {
@@ -36,7 +41,7 @@ export function VideoTile({ onCaptureFrame }: VideoTileProps = {}) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const [state, setState] = useState<WhepState>('connecting');
   const [viewerConnected, setViewerConnected] = useState(() => socketClient.status === 'connected');
-  const stuckUrlRef = useRef<string | null>(null);
+  const [stuckUrl, setStuckUrl] = useState<string | null>(null);
 
   useEffect(() => {
     setViewerConnected(socketClient.status === 'connected');
@@ -47,12 +52,15 @@ export function VideoTile({ onCaptureFrame }: VideoTileProps = {}) {
   const switchStuckBug = runtimeFlags.has('BUG-L2-VIDEO-SWITCH-STUCK');
   const frozenLooksLiveBug = runtimeFlags.has('BUG-L2-FROZEN-LOOKS-LIVE');
 
-  if (!switchStuckBug) {
-    stuckUrlRef.current = video?.url ?? null;
-  } else if (!stuckUrlRef.current && video?.url) {
-    stuckUrlRef.current = video.url;
-  }
-  const activeStreamUrl = switchStuckBug ? (stuckUrlRef.current ?? video?.url ?? null) : (video?.url ?? null);
+  useEffect(() => {
+    if (!switchStuckBug) {
+      setStuckUrl(video?.url ?? null);
+    } else if (!stuckUrl && video?.url) {
+      setStuckUrl(video.url);
+    }
+  }, [switchStuckBug, video?.url, stuckUrl]);
+
+  const activeStreamUrl = switchStuckBug ? (stuckUrl ?? video?.url ?? null) : (video?.url ?? null);
 
   useEffect(() => {
     const el = videoRef.current;
@@ -61,7 +69,15 @@ export function VideoTile({ onCaptureFrame }: VideoTileProps = {}) {
   }, [enabled, activeStreamUrl]);
 
   const health = useVideoHealth(videoRef, enabled, state, viewerConnected, frozenLooksLiveBug, activeStreamUrl);
-  const legacyLabel = !enabled ? 'off' : health.freshness === 'live' ? 'live' : health.freshness === 'disconnected' ? 'reconnecting' : health.freshness;
+  const legacyLabel = lowBandwidthMode
+    ? 'paused'
+    : !enabled
+      ? 'off'
+      : health.freshness === 'live'
+        ? 'live'
+        : health.freshness === 'disconnected'
+          ? 'reconnecting'
+          : health.freshness;
 
   const capture = () => {
     if (!onCaptureFrame || !droneId) return;
@@ -89,11 +105,24 @@ export function VideoTile({ onCaptureFrame }: VideoTileProps = {}) {
       <div className="video-header">
         <div className="video-header-left">
           <span>FPV{device?.name ? ` · ${device.name}` : ''}</span>
-          <FreshnessPill state={health.freshness} detail={health.detail} testId={TESTIDS.videoFreshnessPill} />
+          {lowBandwidthMode ? (
+            <span className="fresh-pill fresh-unavailable" data-testid={TESTIDS.videoFreshnessPill} data-freshness="unavailable">
+              Paused · Data Saver
+            </span>
+          ) : (
+            <FreshnessPill state={health.freshness} detail={health.detail} testId={TESTIDS.videoFreshnessPill} />
+          )}
         </div>
         <div className="video-header-right">
           {onCaptureFrame && droneId && (
-            <button type="button" className="btn-ghost" style={{ padding: 3 }} title="Capture frame" onClick={capture}>
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{ padding: 4, minWidth: 28, minHeight: 28, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}
+              title="Capture frame"
+              aria-label="Capture frame"
+              onClick={capture}
+            >
               <IconCameraCapture size={14} />
             </button>
           )}
@@ -119,6 +148,7 @@ export function VideoTile({ onCaptureFrame }: VideoTileProps = {}) {
         </div>
       ) : enabled ? (
         <video
+          key={activeStreamUrl ?? 'none'}
           data-testid={TESTIDS.videoPlayer}
           data-state={state}
           data-stream-url={activeStreamUrl ?? ''}

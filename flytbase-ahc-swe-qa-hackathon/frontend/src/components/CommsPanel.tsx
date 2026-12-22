@@ -16,6 +16,54 @@ import { TESTIDS } from '../testids';
 import { formatCoords, haversineDistanceM } from '../utils/geo';
 import { IconCameraCapture, IconMapPin, IconSend } from './Icons';
 
+const QUICK_REPLIES = ['En route', 'On scene', 'Hold', 'All clear'] as const;
+const MAX_UPLOAD_DATA_URL_LEN = 300_000;
+
+function compressImageFile(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read image file'));
+    reader.onload = () => {
+      if (typeof reader.result !== 'string') {
+        reject(new Error('Invalid image file'));
+        return;
+      }
+      const img = new Image();
+      img.onerror = () => reject(new Error('File is not a valid image'));
+      img.onload = () => {
+        try {
+          const maxW = 960;
+          const scale = img.width > maxW ? maxW / img.width : 1;
+          const w = Math.max(1, Math.round(img.width * scale));
+          const h = Math.max(1, Math.round(img.height * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            reject(new Error('Could not process image'));
+            return;
+          }
+          ctx.drawImage(img, 0, 0, w, h);
+          let out = canvas.toDataURL('image/jpeg', 0.72);
+          if (out.length > MAX_UPLOAD_DATA_URL_LEN) {
+            out = canvas.toDataURL('image/jpeg', 0.52);
+          }
+          if (out.length > MAX_UPLOAD_DATA_URL_LEN) {
+            reject(new Error('Compressed image still exceeds 300 KB'));
+            return;
+          }
+          resolve(out);
+        } catch {
+          reject(new Error('Could not compress image'));
+        }
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
 export interface CommsPanelProps {
   messages: IncidentMessage[];
   observations: FieldObservation[];
@@ -25,6 +73,7 @@ export interface CommsPanelProps {
   queuedMessageIds: Set<string>;
   incidentLocation: GeoPoint;
   isOwner: boolean;
+  fieldMode?: boolean;
   directTarget?: Participant | null;
   pendingFrameData?: { dataUrl: string; deviceId: string } | null;
   onClearPendingFrame?: () => void;
@@ -59,6 +108,7 @@ export function CommsPanel({
   queuedMessageIds,
   incidentLocation,
   isOwner,
+  fieldMode = false,
   directTarget,
   pendingFrameData,
   onClearPendingFrame,
@@ -72,6 +122,8 @@ export function CommsPanel({
 }: CommsPanelProps) {
   const [tab, setTab] = useState<'messages' | 'observations' | 'requests'>('messages');
   const [text, setText] = useState('');
+  const [sendError, setSendError] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
   const [scope, setScope] = useState<MessageScope>('everyone');
   const [targetParticipantId, setTargetParticipantId] = useState('');
   const [urgent, setUrgent] = useState(false);
@@ -79,6 +131,7 @@ export function CommsPanel({
   const [obsCaption, setObsCaption] = useState('');
   const [obsCategory, setObsCategory] = useState<PinCategory>('hazard');
   const [obsMedia, setObsMedia] = useState<string | undefined>(undefined);
+  const [obsError, setObsError] = useState<string | null>(null);
 
   const [reqNote, setReqNote] = useState('');
   const [reqMode, setReqMode] = useState<'inspect_point' | 'watch_me'>('inspect_point');
@@ -105,47 +158,69 @@ export function CommsPanel({
     if (pendingFrameData) {
       setTab('observations');
       setObsMedia(pendingFrameData.dataUrl);
-      if (!obsCaption) setObsCaption(`Aerial frame from ${pendingFrameData.deviceId}`);
+      setObsCaption((prev) => prev || `Aerial frame from ${pendingFrameData.deviceId}`);
     }
   }, [pendingFrameData]);
 
-  const handleSend = async () => {
-    const trimmed = text.trim();
-    if (!trimmed) return;
-    setText('');
-    await onSendMessage({
-      scope,
-      targetRole: scope === 'team' ? self?.role : undefined,
-      targetParticipantId: scope === 'direct' ? targetParticipantId || undefined : undefined,
-      priority: urgent && canIssueUrgent ? 'urgent_order' : 'normal',
-      text: trimmed,
-    });
-    setUrgent(false);
+  const sendDirectDisabled = scope === 'direct' && !targetParticipantId;
+
+  const handleSend = async (overrideText?: string) => {
+    const trimmed = (overrideText ?? text).trim();
+    if (!trimmed || sendDirectDisabled || sending) return;
+    setSendError(null);
+    setSending(true);
+    try {
+      await onSendMessage({
+        scope,
+        targetRole: scope === 'team' ? self?.role : undefined,
+        targetParticipantId: scope === 'direct' ? targetParticipantId || undefined : undefined,
+        priority: urgent && canIssueUrgent ? 'urgent_order' : 'normal',
+        text: trimmed,
+      });
+      if (!overrideText) setText('');
+      setUrgent(false);
+    } catch (err) {
+      if (!overrideText) setText(trimmed);
+      setSendError((err as Error).message || 'Could not send message');
+    } finally {
+      setSending(false);
+    }
   };
 
-  const handleObsFile = (file: File | undefined) => {
+  const handleObsFile = async (file: File | undefined) => {
+    setObsError(null);
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') setObsMedia(reader.result);
-    };
-    reader.readAsDataURL(file);
+    if (!file.type.startsWith('image/')) {
+      setObsError('Please choose a valid image file (JPEG, PNG, or WebP)');
+      return;
+    }
+    try {
+      const compressed = await compressImageFile(file);
+      setObsMedia(compressed);
+    } catch (err) {
+      setObsError((err as Error).message || 'Could not process image');
+    }
   };
 
   const handleObsSubmit = async () => {
     const caption = obsCaption.trim();
     if (!caption) return;
+    setObsError(null);
     const coords = self?.location ?? incidentLocation;
-    await onCreateObservation({
-      caption,
-      category: obsCategory,
-      coordinates: coords,
-      mediaDataUrl: obsMedia,
-      sourceDeviceId: pendingFrameData?.deviceId,
-    });
-    setObsCaption('');
-    setObsMedia(undefined);
-    onClearPendingFrame?.();
+    try {
+      await onCreateObservation({
+        caption,
+        category: obsCategory,
+        coordinates: coords,
+        mediaDataUrl: obsMedia,
+        sourceDeviceId: pendingFrameData?.deviceId,
+      });
+      setObsCaption('');
+      setObsMedia(undefined);
+      onClearPendingFrame?.();
+    } catch (err) {
+      setObsError((err as Error).message || 'Could not share observation');
+    }
   };
 
   const handleReqSubmit = async () => {
@@ -167,6 +242,15 @@ export function CommsPanel({
     const bat = dd?.battery?.percent !== undefined ? `${Math.round(dd.battery.percent)}%` : null;
     const meta = [dist, bat].filter(Boolean).join(' · ');
     return `${info?.name ?? req.recommendedDroneId}${meta ? ` (${meta})` : ''}`;
+  };
+
+  const computeEligibleTotal = (m: IncidentMessage): number => {
+    const active = participants.filter((p) => p.leftAt === null);
+    if (m.scope === 'everyone') return Math.max(1, active.length);
+    if (m.scope === 'team') {
+      return Math.max(1, active.filter((p) => p.role === m.targetRole || p.id === m.sender.id).length);
+    }
+    return m.targetParticipantId && m.targetParticipantId !== m.sender.id ? 2 : 1;
   };
 
   return (
@@ -191,7 +275,7 @@ export function CommsPanel({
               const queued = queuedMessageIds.has(m.clientMsgId);
               const isUrgent = m.priority === 'urgent_order';
               const selfAcked = selfParticipantId ? m.ackedBy.includes(selfParticipantId) : false;
-              const eligibleTotal = Math.max(1, participants.filter((p) => p.leftAt === null).length);
+              const eligibleTotal = computeEligibleTotal(m);
               return (
                 <div
                   key={m.id}
@@ -231,6 +315,22 @@ export function CommsPanel({
           </div>
 
           <div className="comms-composer">
+            {fieldMode && (
+              <div className="chip-grid" style={{ gap: 4 }}>
+                {QUICK_REPLIES.map((chip) => (
+                  <button
+                    key={chip}
+                    type="button"
+                    className="choice-pill"
+                    style={{ minHeight: 32, padding: '2px 10px', fontSize: 12 }}
+                    disabled={sendDirectDisabled || sending}
+                    onClick={() => void handleSend(chip)}
+                  >
+                    {chip}
+                  </button>
+                ))}
+              </div>
+            )}
             <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
               <select
                 className="field-select"
@@ -272,6 +372,7 @@ export function CommsPanel({
                   ))}
               </select>
             )}
+            {sendError && <div style={{ color: 'var(--error-50)', fontSize: 11 }}>{sendError}</div>}
             <div style={{ display: 'flex', gap: 6 }}>
               <input
                 type="text"
@@ -287,7 +388,14 @@ export function CommsPanel({
                   }
                 }}
               />
-              <button type="button" className="btn btn-primary btn-small" data-testid={TESTIDS.commsSendBtn} onClick={() => void handleSend()}>
+              <button
+                type="button"
+                className="btn btn-primary btn-small"
+                disabled={sendDirectDisabled || sending}
+                data-testid={TESTIDS.commsSendBtn}
+                onClick={() => void handleSend()}
+                aria-label="Send message"
+              >
                 <IconSend size={14} />
               </button>
             </div>
@@ -314,13 +422,14 @@ export function CommsPanel({
                     className="context-chip"
                     onClick={() => onFocusContext({ observationId: o.id, coordinates: o.coordinates, label: o.caption })}
                   >
-                    Pin
+                    Show on map
                   </button>
                 </div>
               </div>
             ))}
           </div>
           <div className="comms-composer">
+            {obsError && <div style={{ color: 'var(--error-50)', fontSize: 11 }}>{obsError}</div>}
             <input
               type="text"
               className="field-input"
@@ -340,7 +449,7 @@ export function CommsPanel({
               <label className="topbar-btn" style={{ cursor: 'pointer' }}>
                 <IconCameraCapture size={14} />
                 Photo
-                <input type="file" accept="image/*" style={{ display: 'none' }} onChange={(e) => handleObsFile(e.target.files?.[0])} />
+                <input type="file" accept="image/jpeg,image/png,image/webp" style={{ display: 'none' }} onChange={(e) => void handleObsFile(e.target.files?.[0])} />
               </label>
               <button type="button" className="btn btn-primary btn-small" onClick={() => void handleObsSubmit()}>
                 Share

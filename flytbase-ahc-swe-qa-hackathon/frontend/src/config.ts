@@ -18,12 +18,12 @@ function asMapTiles(v: string | undefined): MapTiles {
 }
 
 export const config = {
-  apiUrl: w.apiUrl ?? import.meta.env.VITE_API_URL ?? 'http://localhost:4000',
-  whepUrl: w.whepUrl ?? import.meta.env.VITE_WHEP_URL ?? 'http://localhost:8889',
-  orgId: w.orgId ?? import.meta.env.VITE_ORG_ID ?? 'flytbase',
-  mapTiles: asMapTiles(w.mapTiles ?? import.meta.env.VITE_MAP_TILES),
+  apiUrl: w.apiUrl || import.meta.env.VITE_API_URL || 'http://localhost:4000',
+  whepUrl: w.whepUrl || import.meta.env.VITE_WHEP_URL || 'http://localhost:8889',
+  orgId: w.orgId || import.meta.env.VITE_ORG_ID || 'flytbase',
+  mapTiles: asMapTiles(w.mapTiles || import.meta.env.VITE_MAP_TILES),
   /** `world` = Cesium World Terrain (falls back to flat if it cannot load), `flat` = ellipsoid. */
-  mapTerrain: asMapTerrain(w.mapTerrain ?? import.meta.env.VITE_MAP_TERRAIN),
+  mapTerrain: asMapTerrain(w.mapTerrain || import.meta.env.VITE_MAP_TERRAIN),
   /** Optional Cesium ion token; empty uses the token bundled with CesiumJS. */
-  ionToken: w.ionToken ?? import.meta.env.VITE_CESIUM_ION_TOKEN ?? '',
+  ionToken: w.ionToken || import.meta.env.VITE_CESIUM_ION_TOKEN || '',
 };

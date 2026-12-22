@@ -6,7 +6,7 @@ import { apiFetch, onRuntimeFlagsHeader } from '../api/client';
 import { config } from '../config';
 import { useDeviceSubscriptions } from '../hooks/useDeviceSubscriptions';
 import { socketClient } from '../socket/socket-client';
-import { useIncidentStore } from '../store/incident.store';
+import { loadIncidentSession, useIncidentStore } from '../store/incident.store';
 import { useTelemetryStore } from '../store/telemetry.store';
 import { TESTIDS } from '../testids';
 import { AlertToasts } from '../components/AlertToasts';
@@ -55,23 +55,36 @@ export function CockpitPage() {
 
   useDeviceSubscriptions(devices, config.orgId);
 
-  const primaryActive = activeIncidents[0] ?? null;
-
   return (
     <div className="cockpit">
       <header className="cockpit-top">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-          <div className="brand">FlytBase Cockpit</div>
-          {primaryActive && (
-            <Link
-              to={`/incidents/${primaryActive.id}`}
-              className="active-incident-strip"
-              data-testid={TESTIDS.activeIncidentBanner}
-            >
-              <span className={`severity-dot severity-${primaryActive.severity}`} />
-              <span>Active incident · {primaryActive.title} · Open situation room</span>
-            </Link>
-          )}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, overflowX: 'auto', minWidth: 0 }}>
+          <div className="brand" style={{ whiteSpace: 'nowrap' }}>FlytBase Cockpit</div>
+          {activeIncidents.map((inc, idx) => {
+            const hasSession = Boolean(loadIncidentSession(inc.id));
+            return hasSession ? (
+              <Link
+                key={inc.id}
+                to={`/incidents/${inc.id}`}
+                className="active-incident-strip"
+                style={{ whiteSpace: 'nowrap' }}
+                data-testid={idx === 0 ? TESTIDS.activeIncidentBanner : undefined}
+              >
+                <span className={`severity-dot severity-${inc.severity}`} />
+                <span>Resume incident · {inc.title}</span>
+              </Link>
+            ) : (
+              <span
+                key={inc.id}
+                className="active-incident-strip"
+                style={{ whiteSpace: 'nowrap', cursor: 'default' }}
+                data-testid={idx === 0 ? TESTIDS.activeIncidentBanner : undefined}
+              >
+                <span className={`severity-dot severity-${inc.severity}`} />
+                <span>{inc.title} · Active — join via link</span>
+              </span>
+            );
+          })}
         </div>
         <div className="top-right">
           <button

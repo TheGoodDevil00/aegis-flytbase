@@ -23,27 +23,30 @@ export function DeviceList() {
           const flight = dd?.flight_status?.flight_status;
           const dockStatus = dockData?.dock?.status;
           return (
-            <li
-              key={drone.id}
-              data-testid={deviceRowTestId(drone.id)}
-              className={`device-row ${selected === drone.id ? 'selected' : ''}`}
-              onClick={() => {
-                select(drone.id);
-                panTo(drone.id);
-              }}
-            >
-              <div className="device-main">
-                <span className="device-name">{drone.name}</span>
-                {dock && <span className="device-sub">{dock.name}</span>}
-              </div>
-              <div className="device-pills">
-                {dock && <span className={`pill pill-${dockStatus ?? 'unknown'}`}>dock {dockStatus ?? '—'}</span>}
-                <span className={`pill pill-${flight ?? 'unknown'}`}>{flight ?? '—'}</span>
-              </div>
+            <li key={drone.id}>
+              <button
+                type="button"
+                data-testid={deviceRowTestId(drone.id)}
+                className={`device-row ${selected === drone.id ? 'selected' : ''}`}
+                style={{ width: '100%', textAlign: 'left', font: 'inherit' }}
+                onClick={() => {
+                  select(drone.id);
+                  panTo(drone.id);
+                }}
+              >
+                <div className="device-main">
+                  <span className="device-name">{drone.name}</span>
+                  {dock && <span className="device-sub">{dock.name}</span>}
+                </div>
+                <div className="device-pills">
+                  {dock && <span className={`pill pill-${dockStatus ?? 'unknown'}`}>dock {dockStatus ?? '—'}</span>}
+                  <span className={`pill pill-${flight ?? 'unknown'}`}>{flight ?? '—'}</span>
+                </div>
+              </button>
             </li>
           );
         })}
-        {drones.length === 0 && <li className="muted">No drones yet — add one from the control dashboard</li>}
+        {drones.length === 0 && <li className="muted">No drones connected</li>}
       </ul>
     </section>
   );

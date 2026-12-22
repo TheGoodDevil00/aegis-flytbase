@@ -12,6 +12,7 @@ import {
   type TrajectoryKeyframe,
 } from '@cockpit/protocol';
 import { config, type MapTerrain, type MapTiles } from '../config';
+import { socketClient } from '../socket/socket-client';
 import { useIncidentStore } from '../store/incident.store';
 import { useTelemetryStore, type TelemetryState } from '../store/telemetry.store';
 import { TESTIDS } from '../testids';
@@ -34,7 +35,7 @@ const AGENCY_HEX: Record<AgencyRole, string> = {
   paramedics: '#2bb673',
   hazmat: '#eab308',
   security: '#a3a8b8',
-  command: '#c084fc',
+  command: '#cbd5e1',
 };
 
 const AGENCY_CODE: Record<AgencyRole, string> = {
@@ -49,12 +50,12 @@ const AGENCY_CODE: Record<AgencyRole, string> = {
 
 /* Cockpit map assets (apps/cockpit/public/assets), copied into public/assets. */
 const DOCK_ICON = {
-  onlineSelected: 'assets/docks/online-selected-dock.svg',
-  onlineUnselected: 'assets/docks/online-unselected-dock.svg',
-  offlineSelected: 'assets/docks/offline-selected-dock.svg',
-  offlineUnselected: 'assets/docks/offline-unselected-dock.svg',
+  onlineSelected: '/assets/docks/online-selected-dock.svg',
+  onlineUnselected: '/assets/docks/online-unselected-dock.svg',
+  offlineSelected: '/assets/docks/offline-selected-dock.svg',
+  offlineUnselected: '/assets/docks/offline-unselected-dock.svg',
 };
-const DRONE_MODEL = { selected: 'assets/models/drone-model.glb', unselected: 'assets/models/unSelected-drone.glb' };
+const DRONE_MODEL = { selected: '/assets/models/drone-model.glb', unselected: '/assets/models/unSelected-drone.glb' };
 const DRONE_MODEL_STYLE = { minimumPixelSize: 86, maximumScale: 300, scale: 1.0 };
 const DOCK_SCALE_BY_DISTANCE = new Cesium.NearFarScalar(500, 0.9, 8000, 0.4);
 const STALE_AFTER_MS = 5000;
@@ -93,8 +94,19 @@ export interface CesiumMapProps {
   overrideKeyframe?: TrajectoryKeyframe | null;
   overrideAnnotations?: SpatialAnnotation[];
   overrideParticipants?: Participant[];
+  overrideDroneTracks?: Record<string, Array<{ latitude: number; longitude: number; height: number }>>;
   focusLocation?: { lat: number; lon: number; seq: number } | null;
 }
+
+const PIN_CATEGORY_COLOR: Record<string, string> = {
+  hazard: '#f8473a',
+  person: '#f59e0b',
+  structure: '#38bdf8',
+  access: '#22c55e',
+  staging: '#22c55e',
+  staging_point: '#22c55e',
+  general: '#e5e7eb',
+};
 
 const iconCache = new Map<string, string>();
 
@@ -153,7 +165,7 @@ function createImageryProvider(kind: MapTiles): Cesium.UrlTemplateImageryProvide
   });
 }
 
-async function applyTerrain(viewer: Cesium.Viewer, kind: MapTerrain): Promise<void> {
+async function applyTerrain(viewer: Cesium.Viewer, kind: MapTerrain, onTerrainReady?: () => void): Promise<void> {
   if (kind !== 'world') return;
   try {
     if (config.ionToken) Cesium.Ion.defaultAccessToken = config.ionToken;
@@ -161,6 +173,7 @@ async function applyTerrain(viewer: Cesium.Viewer, kind: MapTerrain): Promise<vo
     if (viewer.isDestroyed()) return;
     viewer.scene.terrainProvider = terrain;
     viewer.scene.globe.depthTestAgainstTerrain = true;
+    onTerrainReady?.();
     viewer.scene.requestRender();
   } catch (e) {
     console.warn('[map] Cesium World Terrain unavailable, using flat terrain', e);
@@ -333,7 +346,9 @@ function syncEntities(
   state: TelemetryState,
   flownHome: { current: boolean },
   ground: Map<string, number>,
+  viewerConnected: boolean,
   overrideKeyframe?: TrajectoryKeyframe | null,
+  overrideDroneTracks?: Record<string, Array<{ latitude: number; longitude: number; height: number }>>,
 ): void {
   const byId = new Map<string, DeviceInfo>(state.devices.map((d) => [d.id, d]));
   const keepIds = new Set<string>();
@@ -344,11 +359,12 @@ function syncEntities(
   if (overrideKeyframe) {
     for (const [dId, snap] of Object.entries(overrideKeyframe.drones)) {
       keepIds.add(dId);
-      const droneH = snap.height;
+      const groundH = groundHeight(viewer, ground, `replay:${dId}`, snap.lon, snap.lat);
+      const droneH = groundH + snap.height;
       const entity = viewer.entities.getOrCreateEntity(dId);
       entity.position = new Cesium.ConstantPositionProperty(Cesium.Cartesian3.fromDegrees(snap.lon, snap.lat, droneH));
       entity.orientation = new Cesium.ConstantProperty(droneOrientation(snap.lon, snap.lat, droneH, snap.yaw));
-      syncHeightReference(viewer, dId, snap.lon, snap.lat, droneH, 0, formatHeight(snap.height));
+      syncHeightReference(viewer, dId, snap.lon, snap.lat, droneH, groundH, formatHeight(snap.height));
       syncFovWedge(viewer, dId, snap.lat, snap.lon, snap.height, snap.yaw);
       if (!entity.model) {
         entity.model = new Cesium.ModelGraphics({
@@ -370,10 +386,23 @@ function syncEntities(
         });
       }
       entity.label!.text = new Cesium.ConstantProperty(`${dId} ${snap.status}`);
+
+      const replayTrack = overrideDroneTracks?.[dId];
+      if (replayTrack && replayTrack.length >= 2) {
+        const line = viewer.entities.getOrCreateEntity(trackId(dId));
+        const positions = Cesium.Cartesian3.fromDegreesArrayHeights(
+          replayTrack.flatMap((pt) => [pt.longitude, pt.latitude, groundH + pt.height]),
+        );
+        if (!line.polyline) {
+          line.polyline = new Cesium.PolylineGraphics({ width: 2, material: COLOR_TRACK });
+        }
+        line.polyline.positions = new Cesium.ConstantProperty(positions);
+      }
+
       if (!flownHome.current) {
         flownHome.current = true;
         viewer.camera.flyTo({
-          destination: Cesium.Cartesian3.fromDegrees(snap.lon, snap.lat, HOME_FLY_HEIGHT_M),
+          destination: Cesium.Cartesian3.fromDegrees(snap.lon, snap.lat, groundH + HOME_FLY_HEIGHT_M),
           duration: 0.8,
         });
       }
@@ -447,7 +476,7 @@ function syncEntities(
         ? 'live'
         : evaluateFreshness({
             now,
-            viewerConnected: true,
+            viewerConnected,
             available: true,
             lastReceivedAt: posMeta?.receivedAt ?? null,
             lastLagMs: posMeta?.lagMs,
@@ -494,7 +523,13 @@ function syncEntities(
 
   for (const entity of viewer.entities.values.slice()) {
     const id = String(entity.id);
-    if (id.startsWith('participant:') || id.startsWith('ann:') || id.startsWith('annb:') || id.startsWith('annl:')) {
+    if (
+      id.startsWith('participant:') ||
+      id.startsWith('ann:') ||
+      id.startsWith('annb:') ||
+      id.startsWith('annl:') ||
+      id.startsWith('draft:')
+    ) {
       continue;
     }
     if (!keepIds.has(ownerId(id))) viewer.entities.remove(entity);
@@ -505,19 +540,27 @@ function syncEntities(
 
 function syncIncidentEntities(
   viewer: Cesium.Viewer,
+  ground: Map<string, number>,
   participants: Participant[],
   annotations: SpatialAnnotation[],
   bugFlags: Set<string>,
   overrideKeyframe?: TrajectoryKeyframe | null,
+  draftPoints?: GeoPoint[],
+  draftMode?: string,
 ): void {
   const validIds = new Set<string>();
   const swapBug = bugFlags.has('BUG-L2-MAP-COORD-SWAP');
   const mapCoord = (pt: GeoPoint) =>
     swapBug ? { latitude: pt.latitude - 0.015, longitude: pt.longitude + 0.015 } : pt;
+  const scrubTime = overrideKeyframe?.timestamp ?? null;
 
   // Participant markers
   for (const p of participants) {
-    if (p.leftAt !== null) continue;
+    if (scrubTime !== null) {
+      if (p.joinedAt > scrubTime || (p.leftAt !== null && p.leftAt < scrubTime)) continue;
+    } else if (p.leftAt !== null) {
+      continue;
+    }
     const kfLoc = overrideKeyframe?.participants[p.id];
     const loc = kfLoc ? { latitude: kfLoc.lat, longitude: kfLoc.lon } : p.location;
     if (!loc) continue;
@@ -525,7 +568,8 @@ function syncIncidentEntities(
     const eid = `participant:${p.id}`;
     validIds.add(eid);
     const entity = viewer.entities.getOrCreateEntity(eid);
-    entity.position = new Cesium.ConstantPositionProperty(Cesium.Cartesian3.fromDegrees(loc.longitude, loc.latitude, 2));
+    const groundH = groundHeight(viewer, ground, `p:${p.id}`, loc.longitude, loc.latitude);
+    entity.position = new Cesium.ConstantPositionProperty(Cesium.Cartesian3.fromDegrees(loc.longitude, loc.latitude, groundH + 2));
     if (!entity.billboard) {
       entity.billboard = new Cesium.BillboardGraphics({
         width: 32,
@@ -559,8 +603,12 @@ function syncIncidentEntities(
       const eid = `ann:${ann.id}`;
       validIds.add(eid);
       const entity = viewer.entities.getOrCreateEntity(eid);
-      entity.position = new Cesium.ConstantPositionProperty(Cesium.Cartesian3.fromDegrees(pt.longitude, pt.latitude, 2));
-      const color = ann.kind === 'staging_point' ? '#2bb673' : '#f8473a';
+      const groundH = groundHeight(viewer, ground, `ann:${ann.id}`, pt.longitude, pt.latitude);
+      entity.position = new Cesium.ConstantPositionProperty(Cesium.Cartesian3.fromDegrees(pt.longitude, pt.latitude, groundH + 2));
+      const color =
+        ann.kind === 'staging_point'
+          ? '#22c55e'
+          : (ann.category && PIN_CATEGORY_COLOR[ann.category]) || '#f8473a';
       if (!entity.billboard) {
         entity.billboard = new Cesium.BillboardGraphics({
           width: 26,
@@ -597,10 +645,11 @@ function syncIncidentEntities(
       entity.polyline.positions = new Cesium.ConstantProperty(positions);
 
       const mid = polygonCentroid(pts);
+      const groundH = groundHeight(viewer, ground, `annl:${ann.id}`, mid.longitude, mid.latitude);
       const lid = `annl:${ann.id}`;
       validIds.add(lid);
       const labelEnt = viewer.entities.getOrCreateEntity(lid);
-      labelEnt.position = new Cesium.ConstantPositionProperty(Cesium.Cartesian3.fromDegrees(mid.longitude, mid.latitude, 4));
+      labelEnt.position = new Cesium.ConstantPositionProperty(Cesium.Cartesian3.fromDegrees(mid.longitude, mid.latitude, groundH + 4));
       if (!labelEnt.label) {
         labelEnt.label = new Cesium.LabelGraphics({
           font: '12px Inter, sans-serif',
@@ -643,8 +692,9 @@ function syncIncidentEntities(
       borderEnt.polyline.positions = new Cesium.ConstantProperty([...positions, positions[0]]);
 
       const mid = polygonCentroid(pts);
+      const groundH = groundHeight(viewer, ground, `annl:${ann.id}`, mid.longitude, mid.latitude);
       const labelEnt = viewer.entities.getOrCreateEntity(lid);
-      labelEnt.position = new Cesium.ConstantPositionProperty(Cesium.Cartesian3.fromDegrees(mid.longitude, mid.latitude, 4));
+      labelEnt.position = new Cesium.ConstantPositionProperty(Cesium.Cartesian3.fromDegrees(mid.longitude, mid.latitude, groundH + 4));
       if (!labelEnt.label) {
         labelEnt.label = new Cesium.LabelGraphics({
           font: '12px Inter, sans-serif',
@@ -659,10 +709,71 @@ function syncIncidentEntities(
     }
   }
 
+  // Live draft geometry preview while user places vertices
+  if (draftPoints && draftPoints.length > 0 && draftMode && draftMode !== 'select') {
+    const draftColor =
+      draftMode === 'search_sector' ? COLOR_SECTOR : draftMode === 'staging_point' ? COLOR_STAGING : COLOR_HAZARD;
+    draftPoints.forEach((pt, idx) => {
+      const id = `draft:pt:${idx}`;
+      validIds.add(id);
+      const ent = viewer.entities.getOrCreateEntity(id);
+      const gh = groundHeight(viewer, ground, id, pt.longitude, pt.latitude);
+      ent.position = new Cesium.ConstantPositionProperty(Cesium.Cartesian3.fromDegrees(pt.longitude, pt.latitude, gh + 2));
+      if (!ent.point) {
+        ent.point = new Cesium.PointGraphics({
+          pixelSize: 9,
+          color: draftColor,
+          outlineColor: Cesium.Color.WHITE,
+          outlineWidth: 2,
+          disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        });
+      }
+    });
+    if (draftPoints.length >= 2) {
+      const id = 'draft:line';
+      validIds.add(id);
+      const lineEnt = viewer.entities.getOrCreateEntity(id);
+      const positions = Cesium.Cartesian3.fromDegreesArray(draftPoints.flatMap((c) => [c.longitude, c.latitude]));
+      if (!lineEnt.polyline) {
+        lineEnt.polyline = new Cesium.PolylineGraphics({
+          width: 2.5,
+          clampToGround: true,
+          material: new Cesium.PolylineDashMaterialProperty({
+            color: draftColor,
+            gapColor: Cesium.Color.TRANSPARENT,
+            dashLength: 10,
+          }),
+        });
+      }
+      lineEnt.polyline.positions = new Cesium.ConstantProperty(
+        draftPoints.length >= 3 && (draftMode === 'hazard_zone' || draftMode === 'search_sector')
+          ? [...positions, positions[0]]
+          : positions,
+      );
+    }
+    if (draftPoints.length >= 3 && (draftMode === 'hazard_zone' || draftMode === 'search_sector')) {
+      const id = 'draft:poly';
+      validIds.add(id);
+      const polyEnt = viewer.entities.getOrCreateEntity(id);
+      const positions = Cesium.Cartesian3.fromDegreesArray(draftPoints.flatMap((c) => [c.longitude, c.latitude]));
+      if (!polyEnt.polygon) {
+        polyEnt.polygon = new Cesium.PolygonGraphics({
+          material: draftColor.withAlpha(0.14),
+          classificationType: Cesium.ClassificationType.BOTH,
+        });
+      }
+      polyEnt.polygon.hierarchy = new Cesium.ConstantProperty(new Cesium.PolygonHierarchy(positions));
+    }
+  }
+
   for (const entity of viewer.entities.values.slice()) {
     const id = String(entity.id);
     if (
-      (id.startsWith('participant:') || id.startsWith('ann:') || id.startsWith('annb:') || id.startsWith('annl:')) &&
+      (id.startsWith('participant:') ||
+        id.startsWith('ann:') ||
+        id.startsWith('annb:') ||
+        id.startsWith('annl:') ||
+        id.startsWith('draft:')) &&
       !validIds.has(id)
     ) {
       viewer.entities.remove(entity);
@@ -693,14 +804,23 @@ export function CesiumMap({
   overrideKeyframe = null,
   overrideAnnotations,
   overrideParticipants,
+  overrideDroneTracks,
   focusLocation = null,
 }: CesiumMapProps = {}) {
   const containerRef = useRef<HTMLDivElement>(null);
   const viewerRef = useRef<Cesium.Viewer | null>(null);
+  const groundRef = useRef<Map<string, number>>(new Map());
+  const viewerConnectedRef = useRef<boolean>(socketClient.status === 'connected');
   const onMapClickRef = useRef(onMapClick);
   onMapClickRef.current = onMapClick;
   const overrideKeyframeRef = useRef(overrideKeyframe);
   overrideKeyframeRef.current = overrideKeyframe;
+  const overrideAnnotationsRef = useRef(overrideAnnotations);
+  overrideAnnotationsRef.current = overrideAnnotations;
+  const overrideParticipantsRef = useRef(overrideParticipants);
+  overrideParticipantsRef.current = overrideParticipants;
+  const overrideDroneTracksRef = useRef(overrideDroneTracks);
+  overrideDroneTracksRef.current = overrideDroneTracks;
   const [view, setViewState] = useState<MapView>('3d');
 
   useEffect(() => {
@@ -710,10 +830,41 @@ export function CesiumMap({
     const viewer = new Cesium.Viewer(container, viewerOptions());
     viewerRef.current = viewer;
     tuneScene(viewer);
-    void applyTerrain(viewer, config.mapTerrain);
-    const ground = new Map<string, number>();
+    const ground = groundRef.current;
+    ground.clear();
     const flownHome = { current: false };
     const lastPanSeq = { current: 0 };
+
+    const resyncAll = () => {
+      if (viewer.isDestroyed()) return;
+      syncEntities(
+        viewer,
+        useTelemetryStore.getState(),
+        flownHome,
+        ground,
+        viewerConnectedRef.current,
+        overrideKeyframeRef.current,
+        overrideDroneTracksRef.current,
+      );
+      if (showIncidentLayers) {
+        const incState = useIncidentStore.getState();
+        syncIncidentEntities(
+          viewer,
+          ground,
+          overrideParticipantsRef.current ?? incState.participants,
+          overrideAnnotationsRef.current ?? incState.annotations,
+          incState.__runtimeFlags,
+          overrideKeyframeRef.current,
+          incState.mapTool.draftPoints,
+          incState.mapTool.mode,
+        );
+      }
+    };
+
+    void applyTerrain(viewer, config.mapTerrain, () => {
+      ground.clear();
+      resyncAll();
+    });
 
     // Read-only diagnostic scene bridge
     window.__aegisMapProbe = {
@@ -792,33 +943,54 @@ export function CesiumMap({
       const deviceId = ownerId(entityId);
       if (entityId.startsWith('track:') || entityId.startsWith('fov')) return;
       const { devices, select } = useTelemetryStore.getState();
-      if (devices.some((d) => d.id === deviceId && d.type === 'drone')) select(deviceId);
+      if (devices.some((d) => d.id === deviceId && d.type === 'drone')) {
+        select(deviceId, useIncidentStore.getState().__runtimeFlags);
+      }
     }, Cesium.ScreenSpaceEventType.LEFT_CLICK);
 
-    syncEntities(viewer, useTelemetryStore.getState(), flownHome, ground, overrideKeyframeRef.current);
+    viewerConnectedRef.current = socketClient.status === 'connected';
+    const unsubSocketStatus = socketClient.onStatus((s) => {
+      viewerConnectedRef.current = s === 'connected';
+      resyncAll();
+    });
+
+    resyncAll();
     const unsubTelemetry = useTelemetryStore.subscribe((state) => {
-      syncEntities(viewer, state, flownHome, ground, overrideKeyframeRef.current);
+      syncEntities(
+        viewer,
+        state,
+        flownHome,
+        ground,
+        viewerConnectedRef.current,
+        overrideKeyframeRef.current,
+        overrideDroneTracksRef.current,
+      );
       panToDevice(viewer, state, lastPanSeq, ground);
     });
 
     let unsubIncident = () => {};
     if (showIncidentLayers) {
-      const incState = useIncidentStore.getState();
-      syncIncidentEntities(
-        viewer,
-        overrideParticipants ?? incState.participants,
-        overrideAnnotations ?? incState.annotations,
-        incState.__runtimeFlags,
-        overrideKeyframeRef.current,
-      );
       unsubIncident = useIncidentStore.subscribe((st) => {
-        if (overrideAnnotations || overrideParticipants) return;
-        syncIncidentEntities(viewer, st.participants, st.annotations, st.__runtimeFlags, overrideKeyframeRef.current);
+        syncIncidentEntities(
+          viewer,
+          ground,
+          overrideParticipantsRef.current ?? st.participants,
+          overrideAnnotationsRef.current ?? st.annotations,
+          st.__runtimeFlags,
+          overrideKeyframeRef.current,
+          st.mapTool.draftPoints,
+          st.mapTool.mode,
+        );
       });
     }
 
+    // Periodic freshness ticker so drones immediately dim and mark [STALE]/[OFFLINE] when updates stop.
+    const freshnessTimer = setInterval(resyncAll, 1000);
+
     return () => {
+      clearInterval(freshnessTimer);
       delete window.__aegisMapProbe;
+      unsubSocketStatus();
       unsubTelemetry();
       unsubIncident();
       handler.destroy();
@@ -832,27 +1004,39 @@ export function CesiumMap({
     const viewer = viewerRef.current;
     if (!viewer || viewer.isDestroyed()) return;
     const flownHome = { current: true };
-    const ground = new Map<string, number>();
+    const ground = groundRef.current;
     if (overrideKeyframe !== null) {
-      syncEntities(viewer, useTelemetryStore.getState(), flownHome, ground, overrideKeyframe);
+      syncEntities(
+        viewer,
+        useTelemetryStore.getState(),
+        flownHome,
+        ground,
+        viewerConnectedRef.current,
+        overrideKeyframe,
+        overrideDroneTracks,
+      );
     }
     if (showIncidentLayers) {
       const incState = useIncidentStore.getState();
       syncIncidentEntities(
         viewer,
+        ground,
         overrideParticipants ?? incState.participants,
         overrideAnnotations ?? incState.annotations,
         incState.__runtimeFlags,
         overrideKeyframe,
+        incState.mapTool.draftPoints,
+        incState.mapTool.mode,
       );
     }
-  }, [overrideKeyframe, overrideAnnotations, overrideParticipants, showIncidentLayers]);
+  }, [overrideKeyframe, overrideAnnotations, overrideParticipants, overrideDroneTracks, showIncidentLayers]);
 
   useEffect(() => {
     const viewer = viewerRef.current;
     if (!viewer || viewer.isDestroyed() || !focusLocation) return;
+    const terrainH = groundHeight(viewer, groundRef.current, 'focus', focusLocation.lon, focusLocation.lat);
     viewer.camera.flyTo({
-      destination: Cesium.Cartesian3.fromDegrees(focusLocation.lon, focusLocation.lat, PAN_MIN_HEIGHT_M),
+      destination: Cesium.Cartesian3.fromDegrees(focusLocation.lon, focusLocation.lat, terrainH + PAN_MIN_HEIGHT_M),
       orientation: { heading: 0, pitch: PITCH_2D, roll: 0 },
       duration: 0.7,
     });

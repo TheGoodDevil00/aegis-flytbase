@@ -40,7 +40,7 @@ export function IncidentTopBar({
   onOpenEndConfirm,
   compact,
 }: IncidentTopBarProps) {
-  const [showModeTip] = useState(false);
+  const [ownerMenuOpen, setOwnerMenuOpen] = useState(false);
   const elapsedSec = Math.max(0, Math.floor(((incident.endedAt ?? now) - incident.startedAt) / 1000));
   const activeCount = participants.filter((p) => p.leftAt === null && p.connected).length;
   const totalCount = participants.filter((p) => p.leftAt === null).length;
@@ -88,13 +88,13 @@ export function IncidentTopBar({
                 </button>
               ))}
             </div>
-            <div className="seg-group" role="group" aria-label="Interface mode" title={showModeTip ? 'Switch mode' : undefined}>
+            <div className="seg-group" role="group" aria-label="Interface mode">
               <button
                 type="button"
                 className={viewModeOverride === 'field' ? 'active' : undefined}
                 onClick={() => onViewModeOverride(viewModeOverride === 'field' ? 'command' : 'field')}
               >
-                {viewModeOverride === 'field' ? 'Field view' : 'Command view'}
+                {viewModeOverride === 'field' ? 'Switch to command view' : 'Switch to field view'}
               </button>
             </div>
           </>
@@ -115,6 +115,73 @@ export function IncidentTopBar({
           <IconFileText size={14} />
           {compact ? 'Brief' : 'Situation brief'}
         </button>
+
+        {compact && isOwner && incident.status === 'active' && (
+          <div style={{ position: 'relative' }}>
+            <button
+              type="button"
+              className="topbar-btn"
+              style={{ minHeight: 44 }}
+              aria-expanded={ownerMenuOpen}
+              onClick={() => setOwnerMenuOpen((v) => !v)}
+            >
+              Owner
+            </button>
+            {ownerMenuOpen && (
+              <div
+                style={{
+                  position: 'absolute',
+                  right: 0,
+                  top: '100%',
+                  marginTop: 4,
+                  background: 'var(--bg-level-1)',
+                  border: '1px solid var(--outline-secondary)',
+                  borderRadius: 8,
+                  padding: 6,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 4,
+                  minWidth: 168,
+                  zIndex: 40,
+                }}
+              >
+                <button
+                  type="button"
+                  className="topbar-btn"
+                  style={{ minHeight: 44, justifyContent: 'flex-start' }}
+                  onClick={() => {
+                    setOwnerMenuOpen(false);
+                    onOpenInvite();
+                  }}
+                >
+                  Invite responders
+                </button>
+                <button
+                  type="button"
+                  className="topbar-btn"
+                  style={{ minHeight: 44, justifyContent: 'flex-start' }}
+                  onClick={() => {
+                    setOwnerMenuOpen(false);
+                    onOpenHandover();
+                  }}
+                >
+                  Handover
+                </button>
+                <button
+                  type="button"
+                  className="topbar-btn danger"
+                  style={{ minHeight: 44, justifyContent: 'flex-start' }}
+                  onClick={() => {
+                    setOwnerMenuOpen(false);
+                    onOpenEndConfirm();
+                  }}
+                >
+                  End incident
+                </button>
+              </div>
+            )}
+          </div>
+        )}
 
         {!compact && incident.status === 'active' && (
           <button type="button" className="topbar-btn" data-testid={TESTIDS.inviteModalBtn} onClick={onOpenInvite}>

@@ -20,10 +20,25 @@ export class SocketClient {
 
   private socket: Socket | null = null;
   private handlers = new Map<string, Set<Handler>>();
+  private eventHandlers = new Map<string, Set<Handler>>();
   private deviceHandlers = new Map<string, Set<WildcardHandler>>();
   private statusListeners = new Set<(s: SocketStatus) => void>();
   private flagsListeners = new Set<(flags: BugId[]) => void>();
   private activeIncidentToken: string | null = null;
+  private reconnectTimers = new Set<ReturnType<typeof setTimeout>>();
+
+  private scheduleReconnect(socket: Socket, delayMs: number): void {
+    const timer = setTimeout(() => {
+      this.reconnectTimers.delete(timer);
+      if (this.socket === socket && !socket.connected) socket.connect();
+    }, delayMs);
+    this.reconnectTimers.add(timer);
+  }
+
+  private clearReconnectTimers(): void {
+    for (const t of this.reconnectTimers) clearTimeout(t);
+    this.reconnectTimers.clear();
+  }
 
   connect(url: string, orgId: string, extraAuth?: Record<string, unknown>): void {
     if (this.socket) this.disconnect();
@@ -39,16 +54,9 @@ export class SocketClient {
     this.socket = socket;
 
     socket.on('connect', () => {
+      this.clearReconnectTimers();
       this.setStatus('connected');
       for (const topic of this.handlers.keys()) {
-        if (
-          topic === INCIDENT_SOCKET_EVENTS.STATE_PATCH ||
-          topic === INCIDENT_SOCKET_EVENTS.AUDIT_EVENT ||
-          topic === INCIDENT_SOCKET_EVENTS.CLOSED ||
-          topic === RUNTIME_FLAGS_EVENT
-        ) {
-          continue;
-        }
         socket.emit(CLIENT_EVENTS.SUBSCRIBE, { topic });
       }
       for (const key of this.deviceHandlers.keys()) {
@@ -65,9 +73,7 @@ export class SocketClient {
       // A middleware rejection (server refusing connections) leaves the socket inactive:
       // socket.io will not retry by itself, so we re-kick it after a pause.
       if (!socket.active) {
-        setTimeout(() => {
-          if (this.socket === socket && !socket.connected) socket.connect();
-        }, REJECTED_RETRY_MS);
+        this.scheduleReconnect(socket, REJECTED_RETRY_MS);
       }
     });
 
@@ -79,9 +85,7 @@ export class SocketClient {
       this.setStatus('reconnecting');
       // socket.io does not auto-reconnect after a server-side disconnect; we do.
       if (reason === 'io server disconnect') {
-        setTimeout(() => {
-          if (this.socket === socket) socket.connect();
-        }, SERVER_KICK_RETRY_MS);
+        this.scheduleReconnect(socket, SERVER_KICK_RETRY_MS);
       }
     });
 
@@ -89,7 +93,9 @@ export class SocketClient {
 
     socket.onAny((event: string, payload: unknown) => {
       if (event === CLIENT_EVENTS.DEVICE_TELEMETRY) {
+        if (!payload || typeof payload !== 'object') return;
         const env = payload as WildcardTelemetryEnvelope;
+        if (!env.orgId || !env.deviceId) return;
         const key = `${env.orgId}/${env.deviceId}`;
         const set = this.deviceHandlers.get(key);
         if (set) {
@@ -101,13 +107,19 @@ export class SocketClient {
         for (const l of this.flagsListeners) l(payload as BugId[]);
         return;
       }
+      const evSet = this.eventHandlers.get(event);
+      if (evSet) {
+        for (const h of evSet) h(payload);
+      }
       const set = this.handlers.get(event);
-      if (!set) return;
-      for (const h of set) h(payload);
+      if (set) {
+        for (const h of set) h(payload);
+      }
     });
   }
 
   disconnect(): void {
+    this.clearReconnectTimers();
     this.activeIncidentToken = null;
     if (this.socket) {
       this.socket.removeAllListeners();
@@ -133,17 +145,17 @@ export class SocketClient {
 
   /** Listen to server-pushed events without emitting Subscribe. */
   onEvent(event: string, handler: Handler): () => void {
-    let set = this.handlers.get(event);
+    let set = this.eventHandlers.get(event);
     if (!set) {
       set = new Set();
-      this.handlers.set(event, set);
+      this.eventHandlers.set(event, set);
     }
     set.add(handler);
     return () => {
-      const current = this.handlers.get(event);
+      const current = this.eventHandlers.get(event);
       if (!current) return;
       current.delete(handler);
-      if (current.size === 0) this.handlers.delete(event);
+      if (current.size === 0) this.eventHandlers.delete(event);
     };
   }
 
@@ -205,7 +217,7 @@ export class SocketClient {
   syncIncidentSince<T = unknown>(lastSeq: number): Promise<T | null> {
     return new Promise((resolve) => {
       if (!this.socket?.connected) return resolve(null);
-      const timer = setTimeout(() => resolve(null), 1500);
+      const timer = setTimeout(() => resolve(null), 4000);
       this.socket.emit(INCIDENT_SOCKET_EVENTS.SYNC_SINCE, { lastSeq }, (res: T) => {
         clearTimeout(timer);
         resolve(res);

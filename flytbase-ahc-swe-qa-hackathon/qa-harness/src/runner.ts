@@ -1,13 +1,37 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { chromium } from 'playwright';
+import { chromium, type Page } from 'playwright';
 import { runMultiUserAndRoomProbes } from './probes/multiuser-probe.js';
 import type { ProbeContext, ProbeViolation, QaReport } from './types.js';
 
 const APP_URL = (process.env.APP_URL ?? 'http://localhost:4010').replace(/\/$/, '');
 const API_URL = (process.env.API_URL ?? 'http://localhost:4000').replace(/\/$/, '');
 const runId = `run-${new Date().toISOString().replace(/[:.]/g, '-')}`;
-const REPORT_DIR = process.env.REPORT_DIR ?? join(process.cwd(), 'reports', 'latest');
+const LATEST_DIR = join(process.cwd(), 'reports', 'latest');
+const REPORT_DIR = process.env.REPORT_DIR ?? join(process.cwd(), 'reports', runId);
+
+interface RuntimeErrorRecord {
+  label: string;
+  kind: 'pageerror' | 'console.error';
+  text: string;
+}
+
+function isBenignFaultNoise(text: string): boolean {
+  return (
+    /Failed to load resource.*(404|500|502|503|504|410|403|401)/i.test(text) ||
+    /ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_REFUSED|ERR_ABORTED|net::ERR_/i.test(text) ||
+    /WHEP.*failed|WebRTC.*failed|ICE.*failed/i.test(text) ||
+    /tile.*abort|An error occurred while rendering/i.test(text)
+  );
+}
+
+async function fetchControlOk(url: string, init?: RequestInit): Promise<void> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw new Error(`Control API ${init?.method ?? 'GET'} ${url} failed with HTTP ${res.status}: ${body.slice(0, 200)}`);
+  }
+}
 
 function renderMarkdown(report: QaReport): string {
   const lines: string[] = [
@@ -50,29 +74,52 @@ function renderMarkdown(report: QaReport): string {
 
 async function resetEnvironment(): Promise<void> {
   // Strictly blind: NEVER calls /api/dev/bugs.
-  await fetch(`${API_URL}/api/control/fault`, { method: 'DELETE' }).catch(() => undefined);
-  await fetch(`${API_URL}/api/control/custom-telemetry`, { method: 'DELETE' }).catch(() => undefined);
-  await fetch(`${API_URL}/api/control/sim`, {
+  await fetchControlOk(`${API_URL}/api/control/fault`, { method: 'DELETE' });
+  await fetchControlOk(`${API_URL}/api/control/custom-telemetry`, { method: 'DELETE' });
+  await fetchControlOk(`${API_URL}/api/control/sim`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ action: 'reset' }),
-  }).catch(() => undefined);
-  await fetch(`${API_URL}/api/control/sim`, {
+  });
+  await fetchControlOk(`${API_URL}/api/control/sim`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ action: 'start' }),
-  }).catch(() => undefined);
-  await fetch(`${API_URL}/api/control/video`, {
+  });
+  await fetchControlOk(`${API_URL}/api/control/video`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ action: 'start' }),
-  }).catch(() => undefined);
+  });
 }
 
 async function main(): Promise<void> {
   mkdirSync(REPORT_DIR, { recursive: true });
+  mkdirSync(LATEST_DIR, { recursive: true });
   const startedMs = Date.now();
   const startedAt = new Date(startedMs).toISOString();
+
+  const runtimeErrors: RuntimeErrorRecord[] = [];
+  const attachErrorListeners = (page: Page, label: string) => {
+    page.on('pageerror', (err) => {
+      runtimeErrors.push({
+        label,
+        kind: 'pageerror',
+        text: err.stack ?? err.message,
+      });
+    });
+    page.on('console', (msg) => {
+      if (msg.type() !== 'error') return;
+      const text = msg.text();
+      if (!isBenignFaultNoise(text)) {
+        runtimeErrors.push({
+          label,
+          kind: 'console.error',
+          text,
+        });
+      }
+    });
+  };
 
   const ctx: ProbeContext = {
     appUrl: APP_URL,
@@ -96,11 +143,19 @@ async function main(): Promise<void> {
 
   const browser = await chromium.launch({
     headless: true,
-    args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'],
+    args: [
+      '--use-gl=angle',
+      '--use-angle=swiftshader',
+      '--enable-unsafe-swiftshader',
+      '--ignore-gpu-blocklist',
+      '--disable-dev-shm-usage',
+      '--mute-audio',
+      '--autoplay-policy=no-user-gesture-required',
+    ],
   });
 
   try {
-    await runMultiUserAndRoomProbes(browser, ctx);
+    await runMultiUserAndRoomProbes(browser, ctx, attachErrorListeners);
   } catch (err) {
     ctx.recordCheck(false, {
       invariantId: 'INV-RUNNER-FATAL',
@@ -117,6 +172,24 @@ async function main(): Promise<void> {
     await browser.close();
   }
 
+  // Global uncaught runtime error gate (INV-L1-ZERO-RUNTIME-ERRORS)
+  const pageErrors = runtimeErrors.filter((e) => e.kind === 'pageerror');
+  if (pageErrors.length > 0) {
+    ctx.recordCheck(false, {
+      invariantId: 'INV-L1-ZERO-RUNTIME-ERRORS',
+      level: 1,
+      category: 'Runtime stability',
+      requirementIds: ['NFR-8.1'],
+      summary: `Captured ${pageErrors.length} uncaught pageerror exception(s) during E2E run`,
+      expected: '0 uncaught pageerror exceptions across all browser contexts',
+      observed: pageErrors.map((e) => `[${e.label}] ${e.text.slice(0, 240)}`).join(' | '),
+      reproSteps: ['Run npm run verify against live stack', 'Inspect browser pageerror logs'],
+      evidence: { runtimeErrors },
+    });
+  } else {
+    ctx.recordCheck(true);
+  }
+
   const finishedMs = Date.now();
   const report: QaReport = {
     runId,
@@ -131,10 +204,22 @@ async function main(): Promise<void> {
     violations: ctx.violations,
   };
 
-  writeFileSync(join(REPORT_DIR, 'report.json'), JSON.stringify(report, null, 2), 'utf8');
-  writeFileSync(join(REPORT_DIR, 'report.md'), renderMarkdown(report), 'utf8');
+  const jsonPath = join(REPORT_DIR, 'report.json');
+  const mdPath = join(REPORT_DIR, 'report.md');
+  writeFileSync(jsonPath, JSON.stringify(report, null, 2), 'utf8');
+  writeFileSync(mdPath, renderMarkdown(report), 'utf8');
+  if (REPORT_DIR !== LATEST_DIR) {
+    copyFileSync(jsonPath, join(LATEST_DIR, 'report.json'));
+    copyFileSync(mdPath, join(LATEST_DIR, 'report.md'));
+  }
 
   console.log(`VERDICT: ${report.verdict} (${report.checksPassed}/${report.checksRun} checks passed, ${report.violations.length} violations)`);
+  if (runtimeErrors.length > 0) {
+    console.log(`Runtime warnings/errors observed (${runtimeErrors.length}):`);
+    for (const e of runtimeErrors.slice(0, 10)) {
+      console.log(`  [${e.label}] ${e.kind}: ${e.text.slice(0, 200)}`);
+    }
+  }
   for (const v of report.violations) {
     console.log(`  - [L${v.level}] ${v.invariantId}: ${v.summary}`);
   }

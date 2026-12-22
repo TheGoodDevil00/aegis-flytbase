@@ -197,4 +197,173 @@ describe('incident UI components and flows', () => {
     expect(after.messages[0].text).toBe('Staging ambulance at West Gate');
     expect(after.queuedMessageIds.has(after.messages[0].clientMsgId)).toBe(true);
   });
+
+  it('computes accurate CommsPanel denominators for everyone/team/direct and preserves input on send error', async () => {
+    const { CommsPanel } = await import('../components/CommsPanel');
+    const participants: Participant[] = [
+      { id: 'p1', incidentId: 'inc-1', name: 'Cmdr', role: 'command', deviceMode: 'command', isOwner: true, connected: true, joinedAt: 1, leftAt: null, lastSeenAt: 1, location: null, locationUpdatedAt: null, lastMovedAt: null, stationaryAlert: false },
+      { id: 'p2', incidentId: 'inc-1', name: 'Rao', role: 'fire', deviceMode: 'field', isOwner: false, connected: true, joinedAt: 1, leftAt: null, lastSeenAt: 1, location: null, locationUpdatedAt: null, lastMovedAt: null, stationaryAlert: false },
+      { id: 'p3', incidentId: 'inc-1', name: 'Kaur', role: 'fire', deviceMode: 'field', isOwner: false, connected: true, joinedAt: 1, leftAt: null, lastSeenAt: 1, location: null, locationUpdatedAt: null, lastMovedAt: null, stationaryAlert: false },
+      { id: 'p4', incidentId: 'inc-1', name: 'Nair', role: 'paramedics', deviceMode: 'field', isOwner: false, connected: true, joinedAt: 1, leftAt: null, lastSeenAt: 1, location: null, locationUpdatedAt: null, lastMovedAt: null, stationaryAlert: false },
+    ];
+    const messages: IncidentMessage[] = [
+      { id: 'm1', clientMsgId: 'c1', incidentId: 'inc-1', seq: 1, scope: 'everyone', priority: 'normal', text: 'All hands', sender: { id: 'p1', name: 'Cmdr', role: 'command' }, createdAt: 1, deliveredTo: ['p1', 'p2'], ackedBy: [] },
+      { id: 'm2', clientMsgId: 'c2', incidentId: 'inc-1', seq: 2, scope: 'team', targetRole: 'fire', priority: 'normal', text: 'Fire only', sender: { id: 'p1', name: 'Cmdr', role: 'command' }, createdAt: 2, deliveredTo: ['p1', 'p2'], ackedBy: [] },
+      { id: 'm3', clientMsgId: 'c3', incidentId: 'inc-1', seq: 3, scope: 'direct', targetParticipantId: 'p4', priority: 'normal', text: 'Direct medic', sender: { id: 'p1', name: 'Cmdr', role: 'command' }, createdAt: 3, deliveredTo: ['p1'], ackedBy: [] },
+    ];
+
+    const onSend = vi.fn(async () => {
+      throw new Error('Network offline');
+    });
+
+    render(
+      <CommsPanel
+        messages={messages}
+        observations={[]}
+        droneRequests={[]}
+        participants={participants}
+        selfParticipantId="p1"
+        queuedMessageIds={new Set()}
+        incidentLocation={{ latitude: 18.56, longitude: 73.69 }}
+        isOwner
+        onSendMessage={onSend}
+        onAckMessage={() => undefined}
+        onCreateObservation={async () => undefined}
+        onCreateDroneRequest={async () => undefined}
+        onUpdateDroneRequest={() => undefined}
+        onFocusContext={() => undefined}
+      />,
+    );
+
+    const panelText = screen.getByTestId(TESTIDS.commsPanel).textContent ?? '';
+    expect(panelText).toContain('Delivered 2/4'); // everyone: 4 active
+    expect(panelText).toContain('Delivered 2/3'); // team fire (p2,p3) + sender (p1) = 3
+    expect(panelText).toContain('Delivered 1/2'); // direct sender + target = 2
+
+    const input = screen.getByTestId(TESTIDS.commsInput) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: 'Keep this text' } });
+    fireEvent.click(screen.getByTestId(TESTIDS.commsSendBtn));
+
+    await waitFor(() => expect(onSend).toHaveBeenCalled());
+    await waitFor(() => expect(input.value).toBe('Keep this text'));
+  });
+
+  it('preserves concurrently enqueued outbox items and retries 503 transient errors during flushOutboxAndSync', async () => {
+    const store = useIncidentStore.getState();
+    store.setSession({
+      incidentId: 'inc-1',
+      participantId: 'p1',
+      participantToken: 'tok-1',
+    });
+    store.hydrateFromBundle({
+      incident: {
+        id: 'inc-1',
+        title: 'Flush test',
+        summary: '',
+        severity: 'critical',
+        status: 'active',
+        location: { latitude: 18.56, longitude: 73.69 },
+        assignedDroneIds: [],
+        startedAt: Date.now(),
+        endedAt: null,
+        ownerParticipantId: 'p1',
+        latestSeq: 1,
+      },
+      selfParticipantId: 'p1',
+      roleMode: 'live_participant',
+      participants: [
+        { id: 'p1', incidentId: 'inc-1', name: 'Lead Nair', role: 'paramedics', deviceMode: 'field', isOwner: false, connected: true, joinedAt: 1, leftAt: null, lastSeenAt: 1, location: null, locationUpdatedAt: null, lastMovedAt: null, stationaryAlert: false },
+      ],
+      annotations: [],
+      messages: [],
+      observations: [],
+      droneRequests: [],
+      recentEvents: [],
+      devices: [],
+    });
+
+    // Queue item 1 offline
+    useIncidentStore.setState((s) => ({
+      outbox: [
+        ...s.outbox,
+        {
+          id: 'out-1',
+          kind: 'message',
+          endpoint: '/api/incidents/inc-1/messages',
+          method: 'POST',
+          body: { clientMsgId: 'cm-1', scope: 'everyone', text: 'First queued' },
+          createdAt: Date.now(),
+        },
+      ],
+    }));
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const href = String(url);
+        if ((init?.method ?? 'GET') === 'GET' && href.includes('/api/incidents/inc-1')) {
+          return new Response(
+            JSON.stringify({
+              incident: {
+                id: 'inc-1',
+                title: 'Flush test',
+                summary: '',
+                severity: 'critical',
+                status: 'active',
+                location: { latitude: 18.56, longitude: 73.69 },
+                assignedDroneIds: [],
+                startedAt: Date.now(),
+                endedAt: null,
+                ownerParticipantId: 'p1',
+                latestSeq: 1,
+              },
+              participants: [],
+              annotations: [],
+              messages: [],
+              observations: [],
+              droneRequests: [],
+              recentEvents: [],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        // Concurrently enqueue item 2 while item 1 fails with transient 503
+        useIncidentStore.setState((s) => ({
+          outbox: [
+            ...s.outbox,
+            {
+              id: 'out-2',
+              kind: 'message',
+              endpoint: '/api/incidents/inc-1/messages',
+              method: 'POST',
+              body: { clientMsgId: 'cm-2', scope: 'everyone', text: 'Concurrent item' },
+              createdAt: Date.now(),
+            },
+          ],
+        }));
+        return new Response(JSON.stringify({ error: 'service_unavailable' }), {
+          status: 503,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+
+    await store.flushOutboxAndSync();
+    const remainingIds = useIncidentStore.getState().outbox.map((o) => o.id);
+    expect(remainingIds).toContain('out-1'); // retained due to retryable 503
+    expect(remainingIds).toContain('out-2'); // concurrently added item NOT clobbered
+  });
+
+  it('preserves draftPoints when calling setSupersedesId', () => {
+    const store = useIncidentStore.getState();
+    store.setMapToolMode('hazard_zone');
+    store.addDraftPoint({ latitude: 18.56, longitude: 73.69 });
+    store.addDraftPoint({ latitude: 18.561, longitude: 73.691 });
+    store.addDraftPoint({ latitude: 18.562, longitude: 73.69 });
+    store.setSupersedesId('ann-old-1');
+
+    const tool = useIncidentStore.getState().mapTool;
+    expect(tool.supersedesId).toBe('ann-old-1');
+    expect(tool.draftPoints).toHaveLength(3);
+  });
 });

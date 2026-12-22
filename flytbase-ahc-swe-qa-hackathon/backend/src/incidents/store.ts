@@ -35,9 +35,36 @@ import type {
 import type { BugRegistry } from '../bugs/registry.js';
 
 const MAX_KEYFRAMES = 7200; // 2 hours at 1 Hz
-const MAX_MEDIA_DATA_URL_LEN = 500_000;
-const DOUBLE_JOIN_DEDUP_MS = 3000;
+const MAX_MEDIA_DATA_URL_LEN = 360_000;
+const DATA_URL_IMAGE_RE = /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/;
+const VALID_AGENCY_ROLES = new Set<AgencyRole>(['drone_ops', 'fire', 'police', 'paramedics', 'hazmat', 'security', 'command']);
+const VALID_MESSAGE_SCOPES = new Set<MessageScope>(['everyone', 'team', 'direct']);
+const VALID_MESSAGE_PRIORITIES = new Set<MessagePriority>(['normal', 'urgent_order']);
+const MAX_MESSAGE_LEN = 2000;
 const STATIONARY_MOVE_M = 5;
+const LOCATION_AUDIT_MOVE_M = 15;
+const LOCATION_AUDIT_INTERVAL_MS = 15_000;
+const KEYFRAME_PERIODIC_MS = 5_000;
+const DRONE_STALE_RECOMMEND_MS = 10_000;
+
+function isValidLatLon(lat: unknown, lon: unknown): lat is number {
+  return (
+    typeof lat === 'number' &&
+    typeof lon === 'number' &&
+    Number.isFinite(lat) &&
+    Number.isFinite(lon) &&
+    lat >= -90 &&
+    lat <= 90 &&
+    lon >= -180 &&
+    lon <= 180
+  );
+}
+
+function isValidPoint(pt: unknown): pt is GeoPoint {
+  if (!pt || typeof pt !== 'object') return false;
+  const p = pt as { latitude?: unknown; longitude?: unknown };
+  return isValidLatLon(p.latitude, p.longitude);
+}
 
 function makeToken(): string {
   return randomBytes(16).toString('base64url');
@@ -140,6 +167,7 @@ export interface IncidentManagerHooks {
   onPatch?: (incidentId: string, patch: IncidentPatch) => void;
   onAuditEvent?: (incidentId: string, event: AuditEvent) => void;
   onClosed?: (incidentId: string, incident: IncidentRecord) => void;
+  onParticipantLeft?: (incidentId: string, participantId: string) => void;
 }
 
 export interface IncidentManagerOptions {
@@ -159,6 +187,7 @@ interface InternalIncident {
   sockets: Map<string, Set<string>>; // participantId -> socketIds
   lastDisconnectEventAt: Map<string, number>;
   lastConnectEventAt: Map<string, number>;
+  lastLocationAudit: Map<string, { lat: number; lon: number; at: number }>;
   annotations: SpatialAnnotation[];
   annotationClientIds: Map<string, SpatialAnnotation>;
   messages: IncidentMessage[];
@@ -180,6 +209,7 @@ interface DroneLiveCache {
   yaw?: number;
   battery?: number;
   status?: FlightStatus;
+  updatedAt?: number;
 }
 
 export class IncidentError extends Error {
@@ -199,6 +229,19 @@ function isMessageVisibleTo(msg: IncidentMessage, participant: Participant | und
   if (participant.isOwner || participant.role === 'command') return true;
   if (msg.scope === 'team') return msg.targetRole === participant.role;
   if (msg.scope === 'direct') return msg.targetParticipantId === participant.id;
+  return false;
+}
+
+function isAuditEventVisibleTo(evt: AuditEvent, participant: Participant | undefined): boolean {
+  if (evt.type !== 'message.sent' && evt.type !== 'message.acknowledged') return true;
+  const scope = evt.payload?.scope;
+  if (scope !== 'team' && scope !== 'direct') return true;
+  if (!participant) return false;
+  if (participant.isOwner || participant.role === 'command') return true;
+  const senderId = typeof evt.payload?.senderParticipantId === 'string' ? evt.payload.senderParticipantId : evt.actor.id;
+  if (evt.actor.id === participant.id || senderId === participant.id) return true;
+  if (scope === 'team') return evt.payload?.targetRole === participant.role;
+  if (scope === 'direct') return evt.payload?.targetParticipantId === participant.id;
   return false;
 }
 
@@ -273,13 +316,29 @@ export class IncidentManager {
   ): AuditEvent {
     const seq = inc.record.latestSeq + 1;
     inc.record.latestSeq = seq;
+    let eventSeq = seq;
+    let eventActor = actor;
+    if (this.bugs.isEnabled('BUG-L3-RECONNECT-LOST-AUDIT') && type === 'message.sent') {
+      // Realistic write-path defect: misattribute sender to another participant (or stale owner) and corrupt seq order.
+      const wrongActor =
+        Array.from(inc.participants.values()).find((p) => p.id !== actor.id && p.leftAt === null) ??
+        inc.participants.get(inc.record.ownerParticipantId);
+      if (wrongActor && wrongActor.id !== actor.id) {
+        eventActor = { id: wrongActor.id, name: wrongActor.name, role: wrongActor.role };
+      } else {
+        eventActor = { id: 'system', name: 'Dispatch System', role: 'system' };
+      }
+      if (seq > 2) {
+        eventSeq = seq - 2;
+      }
+    }
     const event: AuditEvent = {
       id: makeId('evt'),
       incidentId: inc.record.id,
-      seq,
+      seq: eventSeq,
       timestamp: Date.now(),
       type,
-      actor,
+      actor: eventActor,
       summary,
       ...(contextRef ? { contextRef } : {}),
       payload,
@@ -299,11 +358,7 @@ export class IncidentManager {
   } {
     const title = (input.title ?? '').trim();
     if (!title) throw new IncidentError(400, 'title_required');
-    if (
-      !input.location ||
-      !Number.isFinite(input.location.latitude) ||
-      !Number.isFinite(input.location.longitude)
-    ) {
+    if (!input.location || !isValidLatLon(input.location.latitude, input.location.longitude)) {
       throw new IncidentError(400, 'location_required');
     }
 
@@ -327,7 +382,9 @@ export class IncidentManager {
       location: {
         latitude: input.location.latitude,
         longitude: input.location.longitude,
-        ...(input.location.altitude !== undefined ? { altitude: input.location.altitude } : {}),
+        ...(input.location.altitude !== undefined && Number.isFinite(input.location.altitude)
+          ? { altitude: input.location.altitude }
+          : {}),
       },
       assignedDroneIds,
       startedAt: now,
@@ -364,6 +421,7 @@ export class IncidentManager {
       sockets: new Map(),
       lastDisconnectEventAt: new Map(),
       lastConnectEventAt: new Map(),
+      lastLocationAudit: new Map(),
       annotations: [],
       annotationClientIds: new Map(),
       messages: [],
@@ -464,7 +522,7 @@ export class IncidentManager {
     incident: IncidentRecord;
     participant: Participant;
     participantToken: string;
-    reviewToken: string;
+    reviewToken: string | null;
     deduplicated: boolean;
   } {
     const incidentId = this.joinTokenIndex.get(joinToken);
@@ -474,57 +532,34 @@ export class IncidentManager {
 
     const name = (input.name ?? '').trim();
     if (!name) throw new IncidentError(400, 'name_required');
+    if (input.location !== undefined && input.location !== null && !isValidPoint(input.location)) {
+      throw new IncidentError(400, 'invalid_location');
+    }
 
     const now = Date.now();
     const doubleJoinBug = this.bugs.isEnabled('BUG-L1-DOUBLE-JOIN');
 
-    if (!doubleJoinBug) {
-      if (input.clientJoinKey) {
-        const existingId = inc.joinKeys.get(input.clientJoinKey);
-        if (existingId) {
-          const existing = inc.participants.get(existingId);
-          const token = inc.participantTokens.get(existingId);
-          if (existing && token) {
-            existing.lastSeenAt = now;
-            return {
-              incident: { ...inc.record },
-              participant: { ...existing },
-              participantToken: token,
-              reviewToken: inc.reviewToken,
-              deduplicated: true,
-            };
-          }
-        }
-      }
-      const normName = name.toLowerCase();
-      for (const p of inc.participants.values()) {
-        if (
-          p.leftAt === null &&
-          p.name.toLowerCase() === normName &&
-          p.role === input.role &&
-          now - p.joinedAt <= DOUBLE_JOIN_DEDUP_MS
-        ) {
-          const token = inc.participantTokens.get(p.id);
-          if (token) {
-            if (input.clientJoinKey) inc.joinKeys.set(input.clientJoinKey, p.id);
-            return {
-              incident: { ...inc.record },
-              participant: { ...p },
-              participantToken: token,
-              reviewToken: inc.reviewToken,
-              deduplicated: true,
-            };
-          }
+    if (!doubleJoinBug && input.clientJoinKey) {
+      const existingId = inc.joinKeys.get(input.clientJoinKey);
+      if (existingId) {
+        const existing = inc.participants.get(existingId);
+        const token = inc.participantTokens.get(existingId);
+        if (existing && token) {
+          existing.lastSeenAt = now;
+          return {
+            incident: { ...inc.record },
+            participant: { ...existing },
+            participantToken: token,
+            reviewToken: null,
+            deduplicated: true,
+          };
         }
       }
     }
 
     const participantId = makeId('prt');
     const participantToken = makeToken();
-    const hasLoc =
-      input.location &&
-      Number.isFinite(input.location.latitude) &&
-      Number.isFinite(input.location.longitude);
+    const hasLoc = Boolean(input.location && isValidLatLon(input.location.latitude, input.location.longitude));
 
     const participant: Participant = {
       id: participantId,
@@ -553,7 +588,7 @@ export class IncidentManager {
       'participant.joined',
       { id: participant.id, name: participant.name, role: participant.role },
       `${participant.name} (${AGENCY_LABELS[participant.role]}) joined`,
-      { deviceMode: participant.deviceMode, hasLocation: Boolean(hasLoc) },
+      { deviceMode: participant.deviceMode, hasLocation: hasLoc },
     );
 
     this.hooks.onPatch?.(inc.record.id, { type: 'participant', payload: { ...participant } });
@@ -561,7 +596,7 @@ export class IncidentManager {
       incident: { ...inc.record },
       participant: { ...participant },
       participantToken,
-      reviewToken: inc.reviewToken,
+      reviewToken: null,
       deduplicated: false,
     };
   }
@@ -624,14 +659,17 @@ export class IncidentManager {
       messages,
       observations: inc.observations.map((o) => ({ ...o })),
       droneRequests: inc.droneRequests.map((r) => ({ ...r })),
-      recentEvents: inc.timeline.slice(-100).map((e) => ({ ...e })),
+      recentEvents: inc.timeline
+        .filter((e) => isAuditEventVisibleTo(e, self))
+        .slice(-100)
+        .map((e) => ({ ...e })),
       devices,
     };
   }
 
   markConnected(incidentId: string, participantId: string, socketId: string): void {
     const inc = this.incidents.get(incidentId);
-    if (!inc) return;
+    if (!inc || inc.record.status !== 'active') return;
     const p = inc.participants.get(participantId);
     if (!p || p.leftAt !== null) return;
     let set = inc.sockets.get(participantId);
@@ -646,7 +684,7 @@ export class IncidentManager {
     p.connected = true;
     p.lastSeenAt = now;
 
-    if (becameConnected && inc.record.status === 'active') {
+    if (becameConnected) {
       const lastEvt = inc.lastConnectEventAt.get(participantId) ?? 0;
       if (now - lastEvt >= 1000 && inc.record.latestSeq > 1) {
         inc.lastConnectEventAt.set(participantId, now);
@@ -659,7 +697,7 @@ export class IncidentManager {
 
   markDisconnected(incidentId: string, participantId: string, socketId: string): void {
     const inc = this.incidents.get(incidentId);
-    if (!inc) return;
+    if (!inc || inc.record.status !== 'active') return;
     const p = inc.participants.get(participantId);
     if (!p) return;
     const set = inc.sockets.get(participantId);
@@ -670,7 +708,7 @@ export class IncidentManager {
     const now = Date.now();
     p.connected = false;
     p.lastSeenAt = now;
-    if (inc.record.status === 'active' && p.leftAt === null) {
+    if (p.leftAt === null) {
       const lastEvt = inc.lastDisconnectEventAt.get(participantId) ?? 0;
       if (now - lastEvt >= 1000) {
         inc.lastDisconnectEventAt.set(participantId, now);
@@ -707,15 +745,15 @@ export class IncidentManager {
     observations: FieldObservation[];
   } {
     const inc = this.getInternal(incidentId);
+    this.assertActive(inc);
     const p = inc.participants.get(participantId);
-    if (p && inc.record.status === 'active') {
-      p.lastSeenAt = Date.now();
-      this.markEligibleMessagesDelivered(inc, p);
-    }
+    if (!p || p.leftAt !== null) throw new IncidentError(403, 'participant_left');
+    p.lastSeenAt = Date.now();
+    this.markEligibleMessagesDelivered(inc, p);
     return {
       latestSeq: inc.record.latestSeq,
-      events: inc.timeline.filter((e) => e.seq > lastSeq),
-      messages: p ? inc.messages.filter((m) => isMessageVisibleTo(m, p)) : [],
+      events: inc.timeline.filter((e) => e.seq > lastSeq && isAuditEventVisibleTo(e, p)),
+      messages: inc.messages.filter((m) => isMessageVisibleTo(m, p)),
       annotations: inc.annotations.slice(),
       participants: Array.from(inc.participants.values()),
       droneRequests: inc.droneRequests.slice(),
@@ -728,7 +766,7 @@ export class IncidentManager {
     this.assertActive(inc);
     const p = inc.participants.get(participantId);
     if (!p) throw new IncidentError(404, 'participant_not_found');
-    if (!Number.isFinite(location.latitude) || !Number.isFinite(location.longitude)) {
+    if (!location || !isValidLatLon(location.latitude, location.longitude)) {
       throw new IncidentError(400, 'invalid_location');
     }
     const now = Date.now();
@@ -736,7 +774,7 @@ export class IncidentManager {
     p.location = {
       latitude: location.latitude,
       longitude: location.longitude,
-      ...(location.altitude !== undefined ? { altitude: location.altitude } : {}),
+      ...(location.altitude !== undefined && Number.isFinite(location.altitude) ? { altitude: location.altitude } : {}),
     };
     p.locationUpdatedAt = now;
     p.lastSeenAt = now;
@@ -745,18 +783,51 @@ export class IncidentManager {
       p.lastMovedAt = now;
       p.stationaryAlert = false;
     }
-    if (!prev) {
+    const lastAudit = inc.lastLocationAudit.get(p.id);
+    const distFromAudit = lastAudit
+      ? haversineDistanceM({ latitude: lastAudit.lat, longitude: lastAudit.lon }, p.location)
+      : Infinity;
+    if (!lastAudit || distFromAudit >= LOCATION_AUDIT_MOVE_M || now - lastAudit.at >= LOCATION_AUDIT_INTERVAL_MS) {
+      inc.lastLocationAudit.set(p.id, { lat: p.location.latitude, lon: p.location.longitude, at: now });
       this.appendAudit(
         inc,
         'participant.location_updated',
         { id: p.id, name: p.name, role: p.role },
-        `${p.name} shared position`,
+        lastAudit ? `${p.name} moved position` : `${p.name} shared position`,
         { location: p.location },
         { coordinates: p.location, label: p.name },
       );
     }
     this.hooks.onPatch?.(inc.record.id, { type: 'participant', payload: { ...p } });
     return { ...p };
+  }
+
+  private recordKeyframe(inc: InternalIncident, now: number, minIntervalMs: number): void {
+    if (now - inc.lastKeyframeAt < minIntervalMs) return;
+    if (inc.keyframes.length >= MAX_KEYFRAMES) return;
+    inc.lastKeyframeAt = now;
+
+    const drones: TrajectoryKeyframe['drones'] = {};
+    for (const dId of inc.record.assignedDroneIds) {
+      const c = this.droneCache.get(dId);
+      if (c && c.lat !== undefined && c.lon !== undefined) {
+        drones[dId] = {
+          lat: c.lat,
+          lon: c.lon,
+          height: c.height ?? 0,
+          yaw: c.yaw ?? 0,
+          battery: c.battery ?? null,
+          status: c.status ?? 'unknown',
+        };
+      }
+    }
+    const participants: TrajectoryKeyframe['participants'] = {};
+    for (const p of inc.participants.values()) {
+      if (p.location) {
+        participants[p.id] = { lat: p.location.latitude, lon: p.location.longitude, connected: p.connected };
+      }
+    }
+    inc.keyframes.push({ timestamp: now, drones, participants });
   }
 
   checkStationaryParticipants(now = Date.now()): void {
@@ -784,6 +855,7 @@ export class IncidentManager {
           this.hooks.onPatch?.(inc.record.id, { type: 'participant', payload: { ...p } });
         }
       }
+      this.recordKeyframe(inc, now, KEYFRAME_PERIODIC_MS);
     }
   }
 
@@ -792,12 +864,20 @@ export class IncidentManager {
     this.assertActive(inc);
     const p = inc.participants.get(participantId);
     if (!p) throw new IncidentError(404, 'participant_not_found');
+    if (p.isOwner) {
+      throw new IncidentError(
+        409,
+        'owner_must_handover_or_close',
+        'Transfer ownership or close the incident before leaving',
+      );
+    }
     const now = Date.now();
     p.leftAt = now;
     p.connected = false;
     p.lastSeenAt = now;
     this.appendAudit(inc, 'participant.left', { id: p.id, name: p.name, role: p.role }, `${p.name} left incident`);
     this.hooks.onPatch?.(inc.record.id, { type: 'participant', payload: { ...p } });
+    this.hooks.onParticipantLeft?.(inc.record.id, p.id);
   }
 
   createAnnotation(incidentId: string, participantId: string, input: CreateAnnotationInput): {
@@ -812,11 +892,26 @@ export class IncidentManager {
 
     const label = (input.label ?? '').trim();
     if (!label) throw new IncidentError(400, 'label_required');
-    if (!input.geometry || !input.geometry.type) throw new IncidentError(400, 'geometry_required');
+    const geom = input.geometry;
+    if (!geom || !geom.type) throw new IncidentError(400, 'geometry_required');
+    if (geom.type === 'Point') {
+      if (!isValidPoint(geom.coordinates)) throw new IncidentError(400, 'invalid_geometry');
+    } else if (geom.type === 'LineString') {
+      if (!Array.isArray(geom.coordinates) || geom.coordinates.length < 2 || !geom.coordinates.every(isValidPoint)) {
+        throw new IncidentError(400, 'invalid_geometry');
+      }
+    } else if (geom.type === 'Polygon') {
+      if (!Array.isArray(geom.coordinates) || geom.coordinates.length < 3 || !geom.coordinates.every(isValidPoint)) {
+        throw new IncidentError(400, 'invalid_geometry');
+      }
+    } else {
+      throw new IncidentError(400, 'invalid_geometry');
+    }
 
     const markerDupBug = this.bugs.isEnabled('BUG-L3-MARKER-FANOUT-DUP');
-    if (input.clientAnnId && !markerDupBug) {
-      const existing = inc.annotationClientIds.get(input.clientAnnId);
+    const annIdemKey = input.clientAnnId ? `${participantId}:${input.clientAnnId}` : null;
+    if (annIdemKey && !markerDupBug) {
+      const existing = inc.annotationClientIds.get(annIdemKey);
       if (existing) {
         return { annotation: { ...existing }, supersededId: existing.supersedesId };
       }
@@ -828,13 +923,13 @@ export class IncidentManager {
 
     if (input.supersedesId) {
       const old = inc.annotations.find((a) => a.id === input.supersedesId);
-      if (old) {
-        version = old.version + 1;
-        superseded = old;
-        if (!markerDupBug) {
-          old.status = 'superseded';
-          old.updatedAt = now;
-        }
+      if (!old) throw new IncidentError(404, 'annotation_not_found');
+      if (old.status !== 'active') throw new IncidentError(409, 'annotation_not_active');
+      version = old.version + 1;
+      superseded = old;
+      if (!markerDupBug) {
+        old.status = 'superseded';
+        old.updatedAt = now;
       }
     }
 
@@ -846,7 +941,7 @@ export class IncidentManager {
       label,
       ...(input.notes ? { notes: input.notes } : {}),
       ...(input.assignedTeam ? { assignedTeam: input.assignedTeam } : {}),
-      geometry: input.geometry,
+      geometry: geom,
       version,
       ...(superseded ? { supersedesId: superseded.id } : {}),
       status: 'active',
@@ -856,7 +951,7 @@ export class IncidentManager {
     };
 
     inc.annotations.push(ann);
-    if (input.clientAnnId && !markerDupBug) inc.annotationClientIds.set(input.clientAnnId, ann);
+    if (annIdemKey && !markerDupBug) inc.annotationClientIds.set(annIdemKey, ann);
 
     const refPoint =
       ann.geometry.type === 'Point' ? ann.geometry.coordinates : ann.geometry.coordinates[0];
@@ -873,7 +968,7 @@ export class IncidentManager {
     if (markerDupBug) {
       const cloned: SpatialAnnotation = {
         ...ann,
-        id: `${ann.id}-dup`,
+        id: makeId('ann'),
       };
       inc.annotations.push(cloned);
       const batch = superseded ? [superseded, ann, cloned] : [ann, cloned];
@@ -893,6 +988,7 @@ export class IncidentManager {
     if (!p) throw new IncidentError(404, 'participant_not_found');
     const ann = inc.annotations.find((a) => a.id === annId);
     if (!ann) throw new IncidentError(404, 'annotation_not_found');
+    if (ann.status !== 'active') throw new IncidentError(409, 'annotation_not_active');
     ann.status = 'resolved';
     ann.updatedAt = Date.now();
     this.appendAudit(
@@ -915,15 +1011,34 @@ export class IncidentManager {
 
     const text = (input.text ?? '').trim();
     if (!text) throw new IncidentError(400, 'text_required');
-    const clientMsgId = (input.clientMsgId ?? '').trim() || makeId('cmsg');
+    if (text.length > MAX_MESSAGE_LEN) throw new IncidentError(400, 'text_too_long');
 
-    const existing = inc.messageClientIds.get(clientMsgId);
+    const scope: MessageScope = input.scope ?? 'everyone';
+    if (!VALID_MESSAGE_SCOPES.has(scope)) throw new IncidentError(400, 'invalid_scope');
+    const priority: MessagePriority = input.priority ?? 'normal';
+    if (!VALID_MESSAGE_PRIORITIES.has(priority)) throw new IncidentError(400, 'invalid_priority');
+
+    if (scope === 'team' && (!input.targetRole || !VALID_AGENCY_ROLES.has(input.targetRole))) {
+      throw new IncidentError(400, 'target_role_required');
+    }
+    if (scope === 'direct') {
+      const target = input.targetParticipantId ? inc.participants.get(input.targetParticipantId) : undefined;
+      if (!target || target.leftAt !== null) {
+        throw new IncidentError(400, 'target_participant_required');
+      }
+    }
+    if (priority === 'urgent_order' && !(p.isOwner || p.role === 'command' || p.role === 'drone_ops')) {
+      throw new IncidentError(403, 'urgent_order_forbidden');
+    }
+
+    const clientMsgId = (input.clientMsgId ?? '').trim() || makeId('cmsg');
+    const msgIdemKey = `${participantId}:${clientMsgId}`;
+
+    const existing = inc.messageClientIds.get(msgIdemKey);
     if (existing) {
       return { message: { ...existing, deliveredTo: [...existing.deliveredTo], ackedBy: [...existing.ackedBy] }, deduplicated: true };
     }
 
-    const scope: MessageScope = input.scope ?? 'everyone';
-    const priority: MessagePriority = input.priority ?? 'normal';
     const now = Date.now();
     const sender = { id: p.id, name: p.name, role: p.role };
 
@@ -951,14 +1066,21 @@ export class IncidentManager {
     };
 
     inc.messages.push(msg);
-    inc.messageClientIds.set(clientMsgId, msg);
+    inc.messageClientIds.set(msgIdemKey, msg);
 
     const evt = this.appendAudit(
       inc,
       'message.sent',
       sender,
       priority === 'urgent_order' ? `Urgent order: ${text}` : `${scope === 'everyone' ? 'Broadcast' : scope === 'team' ? `Team (${input.targetRole})` : 'Direct'}: ${text}`,
-      { messageId: msg.id, scope, priority, targetRole: msg.targetRole, targetParticipantId: msg.targetParticipantId },
+      {
+        messageId: msg.id,
+        scope,
+        priority,
+        targetRole: msg.targetRole,
+        targetParticipantId: msg.targetParticipantId,
+        senderParticipantId: sender.id,
+      },
       input.contextRef,
     );
     msg.seq = evt.seq;
@@ -985,14 +1107,24 @@ export class IncidentManager {
     if (!msg.deliveredTo.includes(p.id)) msg.deliveredTo.push(p.id);
     if (!msg.ackedBy.includes(p.id)) {
       msg.ackedBy.push(p.id);
-      this.appendAudit(
-        inc,
-        'message.acknowledged',
-        { id: p.id, name: p.name, role: p.role },
-        `${p.name} acknowledged: ${msg.text.slice(0, 60)}`,
-        { messageId: msg.id, priority: msg.priority },
-        msg.contextRef,
-      );
+      // Realistic write-path defect: drop ack audit write when BUG-L3-RECONNECT-LOST-AUDIT is enabled.
+      if (!this.bugs.isEnabled('BUG-L3-RECONNECT-LOST-AUDIT')) {
+        this.appendAudit(
+          inc,
+          'message.acknowledged',
+          { id: p.id, name: p.name, role: p.role },
+          `${p.name} acknowledged: ${msg.text.slice(0, 60)}`,
+          {
+            messageId: msg.id,
+            priority: msg.priority,
+            scope: msg.scope,
+            targetRole: msg.targetRole,
+            targetParticipantId: msg.targetParticipantId,
+            senderParticipantId: msg.sender.id,
+          },
+          msg.contextRef,
+        );
+      }
       this.hooks.onPatch?.(inc.record.id, {
         type: 'message',
         payload: { ...msg, deliveredTo: [...msg.deliveredTo], ackedBy: [...msg.ackedBy] },
@@ -1016,19 +1148,21 @@ export class IncidentManager {
 
     const caption = (input.caption ?? '').trim();
     if (!caption) throw new IncidentError(400, 'caption_required');
-    if (
-      !input.coordinates ||
-      !Number.isFinite(input.coordinates.latitude) ||
-      !Number.isFinite(input.coordinates.longitude)
-    ) {
+    if (!input.coordinates || !isValidLatLon(input.coordinates.latitude, input.coordinates.longitude)) {
       throw new IncidentError(400, 'coordinates_required');
     }
-    if (input.mediaDataUrl && input.mediaDataUrl.length > MAX_MEDIA_DATA_URL_LEN) {
-      throw new IncidentError(400, 'media_too_large');
+    if (input.mediaDataUrl !== undefined) {
+      if (typeof input.mediaDataUrl !== 'string' || !DATA_URL_IMAGE_RE.test(input.mediaDataUrl)) {
+        throw new IncidentError(400, 'invalid_media_format');
+      }
+      if (input.mediaDataUrl.length > MAX_MEDIA_DATA_URL_LEN) {
+        throw new IncidentError(400, 'media_too_large');
+      }
     }
 
     const clientObsId = (input.clientObsId ?? '').trim() || makeId('cobs');
-    const existing = inc.observationClientIds.get(clientObsId);
+    const obsIdemKey = `${participantId}:${clientObsId}`;
+    const existing = inc.observationClientIds.get(obsIdemKey);
     if (existing) {
       const ann = existing.annotationId ? inc.annotations.find((a) => a.id === existing.annotationId) : undefined;
       return { observation: { ...existing }, ...(ann ? { annotation: { ...ann } } : {}) };
@@ -1060,7 +1194,7 @@ export class IncidentManager {
     };
 
     inc.observations.push(obs);
-    inc.observationClientIds.set(clientObsId, obs);
+    inc.observationClientIds.set(obsIdemKey, obs);
     this.appendAudit(
       inc,
       'observation.shared',
@@ -1076,24 +1210,35 @@ export class IncidentManager {
   recommendDrone(incidentId: string, coordinates: GeoPoint): string | null {
     const inc = this.incidents.get(incidentId);
     if (!inc || inc.record.assignedDroneIds.length === 0) return null;
-    let bestId: string | null = null;
-    let bestScore = Infinity;
+    const now = Date.now();
+    let bestHealthyId: string | null = null;
+    let bestHealthyScore = Infinity;
+    let bestFallbackId: string | null = null;
+    let bestFallbackScore = Infinity;
 
     for (const droneId of inc.record.assignedDroneIds) {
       const cache = this.droneCache.get(droneId);
       if (!cache || cache.lat === undefined || cache.lon === undefined) {
-        if (bestId === null) bestId = droneId;
+        if (bestFallbackId === null) bestFallbackId = droneId;
         continue;
       }
       const dist = haversineDistanceM({ latitude: cache.lat, longitude: cache.lon }, coordinates);
-      const batteryPenalty = (cache.battery ?? 100) <= 20 ? 5000 : 0;
+      const batteryPenalty = cache.battery !== undefined && cache.battery <= 20 ? 5000 : 0;
       const score = dist + batteryPenalty;
-      if (score < bestScore) {
-        bestScore = score;
-        bestId = droneId;
+      const stale = cache.updatedAt === undefined || now - cache.updatedAt > DRONE_STALE_RECOMMEND_MS;
+      const unavailableStatus = cache.status === 'landing';
+
+      if (!stale && !unavailableStatus) {
+        if (score < bestHealthyScore) {
+          bestHealthyScore = score;
+          bestHealthyId = droneId;
+        }
+      } else if (score < bestFallbackScore) {
+        bestFallbackScore = score;
+        bestFallbackId = droneId;
       }
     }
-    return bestId;
+    return bestHealthyId ?? bestFallbackId;
   }
 
   createDroneRequest(incidentId: string, participantId: string, input: CreateDroneRequestInput): DroneViewRequest {
@@ -1101,11 +1246,7 @@ export class IncidentManager {
     this.assertActive(inc);
     const p = inc.participants.get(participantId);
     if (!p) throw new IncidentError(404, 'participant_not_found');
-    if (
-      !input.coordinates ||
-      !Number.isFinite(input.coordinates.latitude) ||
-      !Number.isFinite(input.coordinates.longitude)
-    ) {
+    if (!input.coordinates || !isValidLatLon(input.coordinates.latitude, input.coordinates.longitude)) {
       throw new IncidentError(400, 'coordinates_required');
     }
 
@@ -1157,6 +1298,10 @@ export class IncidentManager {
       throw new IncidentError(403, 'forbidden');
     }
 
+    if (patch.assignedDroneId !== undefined && !inc.record.assignedDroneIds.includes(patch.assignedDroneId)) {
+      throw new IncidentError(400, 'drone_not_assigned');
+    }
+
     req.status = patch.status;
     if (patch.assignedDroneId !== undefined) req.assignedDroneId = patch.assignedDroneId;
     req.updatedAt = Date.now();
@@ -1196,12 +1341,12 @@ export class IncidentManager {
         return {
           id,
           name: info?.name ?? id,
-          status: cache?.status ?? ('standby' as FlightStatus),
-          battery: cache?.battery ?? 100,
+          status: cache?.status ?? ('unknown' as const),
+          battery: cache?.battery ?? null,
           height: cache?.height ?? 0,
         };
       })
-      .filter((d) => d.status !== 'standby' || d.height > 0);
+      .filter((d) => (d.status !== 'standby' && d.status !== 'unknown') || d.height > 0);
 
     const milestoneTypes = new Set<AuditEventType>([
       'incident.started',
@@ -1310,7 +1455,7 @@ export class IncidentManager {
 
   getReviewBundle(incidentId: string): IncidentReviewBundle {
     const inc = this.getInternal(incidentId);
-    const base: IncidentReviewBundle =
+    return (
       inc.frozenArchive ?? {
         incident: { ...inc.record },
         participants: Array.from(inc.participants.values()),
@@ -1320,30 +1465,8 @@ export class IncidentManager {
         droneRequests: inc.droneRequests.slice(),
         timeline: inc.timeline.slice(),
         keyframes: inc.keyframes.slice(),
-      };
-
-    if (this.bugs.isEnabled('BUG-L3-RECONNECT-LOST-AUDIT')) {
-      const corruptedTimeline = base.timeline
-        .filter((e) => e.type !== 'message.acknowledged')
-        .map((e) => ({ ...e, actor: { ...e.actor } }));
-      if (corruptedTimeline.length >= 3) {
-        const tail = corruptedTimeline.slice(-3).reverse();
-        corruptedTimeline.splice(corruptedTimeline.length - 3, 3, ...tail);
       }
-      const userIdx = corruptedTimeline.findIndex((e) => e.type === 'participant.joined' || e.type === 'message.sent');
-      if (userIdx >= 0) {
-        corruptedTimeline[userIdx] = {
-          ...corruptedTimeline[userIdx],
-          actor: { id: 'unknown', name: 'Unknown', role: 'system' },
-        };
-      }
-      return {
-        ...base,
-        timeline: corruptedTimeline,
-      };
-    }
-
-    return base;
+    );
   }
 
   onTelemetryPublish(msg: PublishMessage): void {
@@ -1353,7 +1476,9 @@ export class IncidentManager {
     const payload = msg.payload as Record<string, unknown> | null;
     if (!payload || typeof payload !== 'object') return;
 
+    const now = Date.now();
     const cache = this.droneCache.get(deviceId) ?? {};
+    cache.updatedAt = now;
     if (attribute === 'global_position') {
       const p = (payload as unknown as GlobalPositionPayload).position;
       if (p) {
@@ -1399,34 +1524,9 @@ export class IncidentManager {
     }
     this.droneCache.set(deviceId, cache);
 
-    const now = Date.now();
     for (const inc of this.incidents.values()) {
       if (inc.record.status !== 'active' || !inc.record.assignedDroneIds.includes(deviceId)) continue;
-      if (now - inc.lastKeyframeAt < 1000) continue;
-      if (inc.keyframes.length >= MAX_KEYFRAMES) continue;
-      inc.lastKeyframeAt = now;
-
-      const drones: TrajectoryKeyframe['drones'] = {};
-      for (const dId of inc.record.assignedDroneIds) {
-        const c = this.droneCache.get(dId);
-        if (c && c.lat !== undefined && c.lon !== undefined) {
-          drones[dId] = {
-            lat: c.lat,
-            lon: c.lon,
-            height: c.height ?? 0,
-            yaw: c.yaw ?? 0,
-            battery: c.battery ?? 100,
-            status: c.status ?? 'standby',
-          };
-        }
-      }
-      const participants: TrajectoryKeyframe['participants'] = {};
-      for (const p of inc.participants.values()) {
-        if (p.location) {
-          participants[p.id] = { lat: p.location.latitude, lon: p.location.longitude, connected: p.connected };
-        }
-      }
-      inc.keyframes.push({ timestamp: now, drones, participants });
+      this.recordKeyframe(inc, now, 1000);
     }
   }
 }

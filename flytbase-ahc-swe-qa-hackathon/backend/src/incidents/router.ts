@@ -5,14 +5,16 @@ import type { BugRegistry } from '../bugs/registry.js';
 import type { SimClient } from '../control/sim-client.js';
 import { IncidentError, type IncidentManager, type TokenResolution } from './store.js';
 
-function extractBearer(req: Request): string | null {
+function extractBearer(req: Request, allowQuery = false): string | null {
   const auth = req.get('authorization');
   if (auth && auth.toLowerCase().startsWith('bearer ')) {
     const token = auth.slice(7).trim();
     if (token) return token;
   }
-  const qToken = req.query.token;
-  if (typeof qToken === 'string' && qToken.trim()) return qToken.trim();
+  if (allowQuery) {
+    const qToken = req.query.token;
+    if (typeof qToken === 'string' && qToken.trim()) return qToken.trim();
+  }
   return null;
 }
 
@@ -53,9 +55,9 @@ export function incidentRouter(incidents: IncidentManager, sim: SimClient, bugs:
   const requireIncidentToken = (
     req: Request,
     allowedKinds: TokenResolution['kind'][],
-    opts: { allowLeft?: boolean } = {},
+    opts: { allowLeft?: boolean; allowQuery?: boolean } = {},
   ): TokenResolution => {
-    const token = extractBearer(req);
+    const token = extractBearer(req, opts.allowQuery === true);
     if (!token) throw new IncidentError(401, 'token_required');
     const resolved = incidents.resolveToken(token);
     if (!resolved) throw new IncidentError(401, 'invalid_token');
@@ -117,7 +119,12 @@ export function incidentRouter(incidents: IncidentManager, sim: SimClient, bugs:
   r.get(
     '/:id/review',
     handle((req, res) => {
-      requireIncidentToken(req, ['review', 'participant', 'owner'], { allowLeft: true });
+      const resolved = requireIncidentToken(req, ['review', 'participant', 'owner'], { allowLeft: true, allowQuery: true });
+      const rec = incidents.getIncidentRecord(req.params.id);
+      if (!rec) throw new IncidentError(404, 'incident_not_found');
+      if (rec.status !== 'closed' && resolved.kind !== 'owner') {
+        throw new IncidentError(403, 'incident_not_closed');
+      }
       res.json(incidents.getReviewBundle(req.params.id));
     }),
   );

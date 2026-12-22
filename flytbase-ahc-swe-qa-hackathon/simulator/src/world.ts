@@ -16,6 +16,7 @@ export interface WorldOptions {
 }
 
 const DOCK_SPACING_M = 150;
+const STANDARD_DRONE_ATTRS = new Set(['global_position', 'attitude', 'heartbeat', 'battery', 'flight_status', 'alerts', 'video']);
 
 export class World {
   readonly drones = new Map<string, Drone>();
@@ -112,16 +113,18 @@ export class World {
   }
 
   setCustomTelemetry(req: CustomTelemetryRequest): { ok: boolean; error?: string } {
+    if (req.attribute.includes('/')) return { ok: false, error: 'invalid attribute' };
     const drone = this.drones.get(req.deviceId);
     if (!drone) return { ok: false, error: 'unknown device' };
     drone.setCustomTelemetry(req.attribute, req.fields);
     return { ok: true };
   }
 
-  clearCustomTelemetry(deviceId?: string, attribute?: string): { ok: boolean } {
+  clearCustomTelemetry(deviceId?: string, attribute?: string): { ok: boolean; error?: string } {
     if (deviceId) {
       const drone = this.drones.get(deviceId);
-      if (drone) drone.clearCustomTelemetry(attribute);
+      if (!drone) return { ok: false, error: 'unknown device' };
+      drone.clearCustomTelemetry(attribute);
     } else {
       for (const drone of this.drones.values()) drone.clearCustomTelemetry(attribute);
     }
@@ -152,7 +155,6 @@ export class World {
     const slow = this.tick % 2 === 0;
     const out: PublishMessage[] = [];
     const t = (deviceId: string, attr: Parameters<typeof topic>[2]) => topic(this.opts.orgId, deviceId, attr);
-    const standardDroneAttrs = new Set(['global_position', 'attitude', 'heartbeat', 'battery', 'flight_status']);
 
     for (const drone of this.drones.values()) {
       drone.tick(dt);
@@ -163,8 +165,8 @@ export class World {
         out.push({ topic: t(drone.id, 'battery'), payload: drone.batteryPayload() });
         out.push({ topic: t(drone.id, 'flight_status'), payload: drone.flightStatus() });
         for (const [attr, fields] of drone.getCustomTelemetry()) {
-          if (!standardDroneAttrs.has(attr)) {
-            out.push({ topic: `${this.opts.orgId}/${drone.id}/telemetry/${attr}`, payload: { ...fields, timestamp: now } });
+          if (!STANDARD_DRONE_ATTRS.has(attr) && !attr.includes('/')) {
+            out.push({ topic: topic(this.opts.orgId, drone.id, attr), payload: { ...fields, timestamp: now } });
           }
         }
       }

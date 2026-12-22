@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { AGENCY_LABELS, type AgencyRole, type SitRepDigest } from '@cockpit/protocol';
 import { TESTIDS } from '../testids';
 import { formatElapsedHms } from '../utils/freshness';
@@ -9,12 +10,30 @@ export interface SitRepModalProps {
 }
 
 export function SitRepModal({ digest, onClose }: SitRepModalProps) {
+  useEffect(() => {
+    if (!digest) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [digest, onClose]);
+
   if (!digest) return null;
 
   const roleEntries = Object.entries(digest.activeParticipantsByRole) as Array<[AgencyRole, number]>;
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Situation brief" data-testid={TESTIDS.sitrepModal}>
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Situation brief"
+      data-testid={TESTIDS.sitrepModal}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
       <div className="modal-card">
         <div className="modal-header">
           <div>
@@ -87,7 +106,7 @@ export function SitRepModal({ digest, onClose }: SitRepModalProps) {
             <div className="chip-grid">
               {digest.airborneDrones.map((d) => (
                 <span key={d.id} className="pill mono">
-                  {d.name} · {Math.round(d.battery)}% · {Math.round(d.height)}m
+                  {d.name} · {d.battery !== null ? `${Math.round(d.battery)}%` : '—'} · {Math.round(d.height)}m
                 </span>
               ))}
             </div>

@@ -18,6 +18,8 @@ interface VideoFault {
   until: number | null;
   value?: number;
   timers: ReturnType<typeof setTimeout>[];
+  resumeTimer: ReturnType<typeof setTimeout> | null;
+  cancelled: boolean;
 }
 
 const DEFAULT_SECONDS: Partial<Record<FaultKind, number>> = {
@@ -77,13 +79,27 @@ export class FaultController {
     if (this.active(this.simOffline)) out.push({ kind: 'sim-offline', until: this.simOffline!.until });
     if (this.active(this.delay)) out.push({ kind: 'socket-delay', until: this.delay!.until, value: this.delay!.ms });
     if (this.active(this.drop)) out.push({ kind: 'socket-drop', until: this.drop!.until, value: this.drop!.pct });
-    for (const [deviceId, f] of this.videoFaults) out.push({ kind: f.kind, deviceId, until: f.until, value: f.value });
+    const now = this.now();
+    for (const [deviceId, f] of [...this.videoFaults]) {
+      if (f.until !== null && f.until <= now) {
+        this.videoFaults.delete(deviceId);
+        continue;
+      }
+      out.push({ kind: f.kind, deviceId, until: f.until, value: f.value });
+    }
     return out;
   }
 
   async apply(req: FaultRequest): Promise<ActiveFault[]> {
-    const seconds = req.seconds ?? DEFAULT_SECONDS[req.kind];
-    const until = seconds && seconds > 0 ? this.now() + seconds * 1000 : null;
+    const rawSeconds = req.seconds ?? DEFAULT_SECONDS[req.kind];
+    if (rawSeconds !== undefined && !Number.isFinite(rawSeconds)) {
+      throw new Error('seconds must be a finite number');
+    }
+    if (req.value !== undefined && !Number.isFinite(req.value)) {
+      throw new Error('value must be a finite number');
+    }
+    const seconds = rawSeconds;
+    const until = seconds !== undefined && seconds > 0 ? this.now() + seconds * 1000 : null;
 
     switch (req.kind) {
       case 'socket-kick':
@@ -119,9 +135,9 @@ export class FaultController {
 
   private async applyVideo(deviceId: string, kind: FaultKind, until: number | null, value?: number): Promise<void> {
     await this.clearVideo(deviceId);
-    const fault: VideoFault = { kind, until, value, timers: [] };
+    const fault: VideoFault = { kind, until, value, timers: [], resumeTimer: null, cancelled: false };
     this.videoFaults.set(deviceId, fault);
-    const ms = until === null ? null : until - this.now();
+    const ms = until === null ? null : Math.max(0, until - this.now());
     const endTimer = (fn: () => void) => {
       if (ms !== null) fault.timers.push(setTimeout(fn, ms));
     };
@@ -129,26 +145,35 @@ export class FaultController {
     switch (kind) {
       case 'video-freeze':
         await this.deps.video.pause(deviceId);
-        endTimer(() => void this.clearVideo(deviceId));
+        endTimer(() => void this.clearVideo(deviceId).catch(() => undefined));
         break;
       case 'video-stutter':
       case 'video-degrade': {
         const mode: VideoMode = kind === 'video-stutter' ? 'stutter' : 'degrade';
         await this.deps.video.setMode(deviceId, mode);
-        endTimer(() => void this.clearVideo(deviceId));
+        endTimer(() => void this.clearVideo(deviceId).catch(() => undefined));
         break;
       }
       case 'video-flicker': {
         const period = Math.max(2, value ?? 5) * 1000;
         const tick = () => {
-          void this.deps.video.pause(deviceId).then(() => {
-            fault.timers.push(setTimeout(() => void this.deps.video.resume(deviceId), 1500));
-          });
+          void this.deps.video
+            .pause(deviceId)
+            .then(() => {
+              if (fault.cancelled) return;
+              if (fault.resumeTimer) clearTimeout(fault.resumeTimer);
+              fault.resumeTimer = setTimeout(() => {
+                fault.resumeTimer = null;
+                if (fault.cancelled) return;
+                void this.deps.video.resume(deviceId).catch(() => undefined);
+              }, 1500);
+            })
+            .catch(() => undefined);
         };
         const interval = setInterval(tick, period);
         fault.timers.push(interval as unknown as ReturnType<typeof setTimeout>);
         tick();
-        endTimer(() => void this.clearVideo(deviceId));
+        endTimer(() => void this.clearVideo(deviceId).catch(() => undefined));
         break;
       }
       default:
@@ -159,13 +184,18 @@ export class FaultController {
   private async clearVideo(deviceId: string): Promise<void> {
     const f = this.videoFaults.get(deviceId);
     if (!f) return;
+    f.cancelled = true;
+    if (f.resumeTimer) {
+      clearTimeout(f.resumeTimer);
+      f.resumeTimer = null;
+    }
     for (const t of f.timers) {
       clearTimeout(t);
       clearInterval(t as unknown as ReturnType<typeof setInterval>);
     }
     this.videoFaults.delete(deviceId);
-    await this.deps.video.setMode(deviceId, 'normal');
-    await this.deps.video.resume(deviceId);
+    await this.deps.video.setMode(deviceId, 'normal').catch(() => undefined);
+    await this.deps.video.resume(deviceId).catch(() => undefined);
   }
 
   async clear(kind?: FaultKind, deviceId?: string): Promise<ActiveFault[]> {

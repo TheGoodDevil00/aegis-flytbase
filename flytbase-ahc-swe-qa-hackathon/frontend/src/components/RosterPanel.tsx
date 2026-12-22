@@ -69,9 +69,9 @@ export function RosterPanel({
                 {p.location && (
                   <button
                     type="button"
-                    className="btn-ghost"
-                    style={{ padding: 4 }}
+                    className="btn-ghost icon-target-btn"
                     title="Center on responder"
+                    aria-label={`Center on ${p.name}`}
                     onClick={() => onPanTo(p.location!)}
                   >
                     <IconCrosshair size={14} />
@@ -80,9 +80,9 @@ export function RosterPanel({
                 {p.id !== selfParticipantId && (
                   <button
                     type="button"
-                    className="btn-ghost"
-                    style={{ padding: 4 }}
+                    className="btn-ghost icon-target-btn"
                     title="Direct message"
+                    aria-label={`Direct message ${p.name}`}
                     onClick={() => onDirectMessage(p)}
                   >
                     <IconSend size={14} />

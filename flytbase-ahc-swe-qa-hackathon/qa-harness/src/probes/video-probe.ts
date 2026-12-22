@@ -1,9 +1,32 @@
 import type { Page } from 'playwright';
 import { safeScreenshot, type ProbeContext, type VideoPerceptionSample } from '../types.js';
 
+async function fetchControlOk(url: string, init?: RequestInit): Promise<Response> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw new Error(`Control API ${init?.method ?? 'GET'} ${url} failed with HTTP ${res.status}: ${body.slice(0, 200)}`);
+  }
+  return res;
+}
+
+export async function waitForCondition(
+  fn: () => Promise<boolean>,
+  timeoutMs: number,
+  intervalMs = 250,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await fn().catch(() => false)) return true;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  return fn().catch(() => false);
+}
+
 export async function sampleVideoPerception(page: Page, durationMs = 2200): Promise<VideoPerceptionSample> {
-  return page.evaluate(`(async () => {
-    const ms = ${JSON.stringify(durationMs)};
+  // Typed arrow function with ZERO nested function or arrow declarations inside
+  // so tsx/esbuild keepNames never emits __name() inside the serialized browser script.
+  return page.evaluate(async (ms: number): Promise<VideoPerceptionSample> => {
     const el = document.querySelector('[data-testid="video-player"]');
     const pill = document.querySelector('[data-testid="video-freshness-pill"]');
     const tile = el ? el.closest('.video-tile') : null;
@@ -29,6 +52,7 @@ export async function sampleVideoPerception(page: Page, durationMs = 2200): Prom
         headerText,
         freshnessPillText,
         freshnessState,
+        canvasCaptureError: false,
       };
     }
 
@@ -36,24 +60,29 @@ export async function sampleVideoPerception(page: Page, durationMs = 2200): Prom
     canvas.width = 64;
     canvas.height = 36;
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const pixels = 64 * 36;
+    let canvasCaptureError = false;
 
-    function capture() {
-      if (!ctx || el.videoWidth === 0 || el.videoHeight === 0) {
-        return { data: new Uint8ClampedArray(64 * 36 * 4), hash: '', rgb: [0, 0, 0] };
-      }
+    const qStart = typeof el.getVideoPlaybackQuality === 'function' ? el.getVideoPlaybackQuality() : null;
+    const startQuality = qStart ? qStart.totalVideoFrames : 0;
+
+    let startData = new Uint8ClampedArray(pixels * 4);
+    let dHashStart = '';
+    let meanRgbStart: [number, number, number] = [0, 0, 0];
+
+    if (ctx && el.videoWidth > 0 && el.videoHeight > 0) {
       try {
         ctx.drawImage(el, 0, 0, 64, 36);
-        const img = ctx.getImageData(0, 0, 64, 36).data;
+        startData = ctx.getImageData(0, 0, 64, 36).data;
         let r = 0;
         let g = 0;
         let b = 0;
-        const pixels = 64 * 36;
-        for (let i = 0; i < img.length; i += 4) {
-          r += img[i];
-          g += img[i + 1];
-          b += img[i + 2];
+        for (let i = 0; i < startData.length; i += 4) {
+          r += startData[i];
+          g += startData[i + 1];
+          b += startData[i + 2];
         }
-        let hash = '';
+        meanRgbStart = [r / pixels, g / pixels, b / pixels];
         for (let row = 0; row < 8; row++) {
           for (let col = 0; col < 8; col++) {
             const x1 = Math.floor((col / 9) * 64);
@@ -61,44 +90,75 @@ export async function sampleVideoPerception(page: Page, durationMs = 2200): Prom
             const y = Math.floor((row / 8) * 36);
             const i1 = (y * 64 + x1) * 4;
             const i2 = (y * 64 + x2) * 4;
-            const l1 = 0.299 * img[i1] + 0.587 * img[i1 + 1] + 0.114 * img[i1 + 2];
-            const l2 = 0.299 * img[i2] + 0.587 * img[i2 + 1] + 0.114 * img[i2 + 2];
-            hash += l1 > l2 ? '1' : '0';
+            const l1 = 0.299 * startData[i1] + 0.587 * startData[i1 + 1] + 0.114 * startData[i1 + 2];
+            const l2 = 0.299 * startData[i2] + 0.587 * startData[i2 + 1] + 0.114 * startData[i2 + 2];
+            dHashStart += l1 > l2 ? '1' : '0';
           }
         }
-        return { data: img, hash, rgb: [r / pixels, g / pixels, b / pixels] };
       } catch {
-        return { data: new Uint8ClampedArray(64 * 36 * 4), hash: '', rgb: [0, 0, 0] };
+        canvasCaptureError = true;
       }
     }
 
-    const qStart = el.getVideoPlaybackQuality ? el.getVideoPlaybackQuality() : null;
-    const startQuality = (qStart && qStart.totalVideoFrames) || 0;
-    const startTime = el.currentTime;
-    const startCap = capture();
+    await new Promise((resolve) => setTimeout(resolve, ms));
 
-    await new Promise((r) => setTimeout(r, ms));
+    const qEnd = typeof el.getVideoPlaybackQuality === 'function' ? el.getVideoPlaybackQuality() : null;
+    const endQuality = qEnd ? qEnd.totalVideoFrames : 0;
 
-    const qEnd = el.getVideoPlaybackQuality ? el.getVideoPlaybackQuality() : null;
-    const endQuality = (qEnd && qEnd.totalVideoFrames) || 0;
-    const endTime = el.currentTime;
-    const endCap = capture();
+    let endData = new Uint8ClampedArray(pixels * 4);
+    let dHashEnd = '';
+    let meanRgbEnd: [number, number, number] = [0, 0, 0];
 
-    const frameDiff = Math.max(0, endQuality - startQuality);
-    const timeMoved = endTime > startTime + 0.01;
-    let deltaSum = 0;
-    for (let i = 0; i < startCap.data.length; i += 4) {
-      deltaSum +=
-        Math.abs(startCap.data[i] - endCap.data[i]) +
-        Math.abs(startCap.data[i + 1] - endCap.data[i + 1]) +
-        Math.abs(startCap.data[i + 2] - endCap.data[i + 2]);
+    if (ctx && el.videoWidth > 0 && el.videoHeight > 0) {
+      try {
+        ctx.drawImage(el, 0, 0, 64, 36);
+        endData = ctx.getImageData(0, 0, 64, 36).data;
+        let r = 0;
+        let g = 0;
+        let b = 0;
+        for (let i = 0; i < endData.length; i += 4) {
+          r += endData[i];
+          g += endData[i + 1];
+          b += endData[i + 2];
+        }
+        meanRgbEnd = [r / pixels, g / pixels, b / pixels];
+        for (let row = 0; row < 8; row++) {
+          for (let col = 0; col < 8; col++) {
+            const x1 = Math.floor((col / 9) * 64);
+            const x2 = Math.floor(((col + 1) / 9) * 64);
+            const y = Math.floor((row / 8) * 36);
+            const i1 = (y * 64 + x1) * 4;
+            const i2 = (y * 64 + x2) * 4;
+            const l1 = 0.299 * endData[i1] + 0.587 * endData[i1 + 1] + 0.114 * endData[i1 + 2];
+            const l2 = 0.299 * endData[i2] + 0.587 * endData[i2 + 1] + 0.114 * endData[i2 + 2];
+            dHashEnd += l1 > l2 ? '1' : '0';
+          }
+        }
+      } catch {
+        canvasCaptureError = true;
+      }
     }
-    const meanPixelDelta = Math.round((deltaSum / (64 * 36 * 3)) * 100) / 100;
-    const paintedFrames = frameDiff > 0 ? frameDiff : timeMoved && meanPixelDelta > 0.1 ? Math.round((ms / 1000) * 10) : 0;
+
+    let deltaSum = 0;
+    for (let i = 0; i < startData.length; i += 4) {
+      deltaSum +=
+        Math.abs(startData[i] - endData[i]) +
+        Math.abs(startData[i + 1] - endData[i + 1]) +
+        Math.abs(startData[i + 2] - endData[i + 2]);
+    }
+    const meanPixelDelta = Math.round((deltaSum / (pixels * 3)) * 100) / 100;
+    const paintedFrames = Math.max(0, endQuality - startQuality);
 
     const src = el.srcObject;
-    const vTracks = src && src.getVideoTracks ? src.getVideoTracks() : [];
+    const vTracks = src instanceof MediaStream ? src.getVideoTracks() : [];
     const streamTrackId = vTracks.length > 0 ? vTracks[0].id : null;
+
+    const endPill = document.querySelector('[data-testid="video-freshness-pill"]');
+    const endTile = el.closest('.video-tile');
+    const endHeaderEl = endTile ? endTile.querySelector('.video-header') : null;
+    const endHeaderText = endHeaderEl && endHeaderEl.textContent ? endHeaderEl.textContent.trim() : headerText;
+    const endFreshnessPillText = endPill && endPill.textContent ? endPill.textContent.trim() : '';
+    const endFreshnessState = (endPill && endPill.getAttribute('data-freshness')) || 'unknown';
 
     return {
       enabled: true,
@@ -107,46 +167,66 @@ export async function sampleVideoPerception(page: Page, durationMs = 2200): Prom
       paintedFrames,
       effectiveFps: Math.round((paintedFrames / (ms / 1000)) * 10) / 10,
       meanPixelDelta,
-      dHashStart: startCap.hash,
-      dHashEnd: endCap.hash,
-      meanRgbStart: startCap.rgb,
-      meanRgbEnd: endCap.rgb,
+      dHashStart,
+      dHashEnd,
+      meanRgbStart,
+      meanRgbEnd,
       streamTrackId,
       streamUrlAttr: el.getAttribute('data-stream-url'),
-      headerText,
-      freshnessPillText,
-      freshnessState,
+      headerText: endHeaderText,
+      freshnessPillText: endFreshnessPillText,
+      freshnessState: endFreshnessState,
+      canvasCaptureError,
     };
-  })()`) as Promise<VideoPerceptionSample>;
+  }, durationMs);
 }
 
 function rgbDistance(a: [number, number, number], b: [number, number, number]): number {
   return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
 }
 
+function hammingDistance(a: string, b: string): number {
+  if (!a || !b || a.length !== b.length) return 0;
+  let dist = 0;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) dist += 1;
+  }
+  return dist;
+}
+
 export async function runVideoProbes(page: Page, ctx: ProbeContext): Promise<void> {
   // Ensure video is enabled for drone-1 and drone-2
-  await fetch(`${ctx.apiUrl}/api/control/video`, {
+  await fetchControlOk(`${ctx.apiUrl}/api/control/video`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ action: 'start' }),
-  }).catch(() => undefined);
+  });
 
-  await page.click('[data-testid="device-row-drone-1"]').catch(() => undefined);
-  await page.waitForTimeout(2800);
+  await page.click('[data-testid="device-row-drone-1"]');
+  await waitForCondition(async () => {
+    const state = await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness');
+    return state === 'live';
+  }, 10_000, 300);
 
   // INV-VID-LIVE-MOTION
   const sample1 = await sampleVideoPerception(page, 2200);
-  if (!sample1.enabled || sample1.paintedFrames < 8 || sample1.meanPixelDelta <= 0.5 || sample1.freshnessState !== 'live') {
+  if (
+    !sample1.enabled ||
+    sample1.canvasCaptureError ||
+    sample1.videoWidth === 0 ||
+    sample1.paintedFrames < 8 ||
+    sample1.meanPixelDelta <= 0.5 ||
+    sample1.freshnessState !== 'live'
+  ) {
     const shot = await safeScreenshot(page, ctx.reportDir, 'vid-live-motion');
     ctx.recordCheck(false, {
       invariantId: 'INV-VID-LIVE-MOTION',
       level: 2,
       category: 'Video and media',
       requirementIds: ['FR-3.1', 'FR-3.2'],
-      summary: 'Healthy video feed failed live motion or Live freshness assertion',
-      expected: 'enabled=true, paintedFrames>=8, meanPixelDelta>0.5, freshness=live',
-      observed: `enabled=${sample1.enabled}, frames=${sample1.paintedFrames}, pixelDelta=${sample1.meanPixelDelta}, freshness=${sample1.freshnessState} ("${sample1.freshnessPillText}")`,
+      summary: 'Healthy video feed failed live motion, canvas capture, or Live freshness assertion',
+      expected: 'enabled=true, canvasCaptureError=false, width>0, paintedFrames>=8, meanPixelDelta>0.5, freshness=live',
+      observed: `enabled=${sample1.enabled}, captureErr=${sample1.canvasCaptureError}, size=${sample1.videoWidth}x${sample1.videoHeight}, frames=${sample1.paintedFrames}, pixelDelta=${sample1.meanPixelDelta}, freshness=${sample1.freshnessState} ("${sample1.freshnessPillText}")`,
       reproSteps: ['Start all drone video feeds', 'Select Drone 1', 'Sample WebRTC frame delta over 2.2s'],
       screenshotPath: shot,
       evidence: { sample1 },
@@ -159,7 +239,12 @@ export async function runVideoProbes(page: Page, ctx: ProbeContext): Promise<voi
   const hasDrone2 = (await page.locator('[data-testid="device-row-drone-2"]').count()) > 0;
   if (hasDrone2) {
     await page.click('[data-testid="device-row-drone-2"]');
-    await page.waitForTimeout(2600);
+    await waitForCondition(async () => {
+      const s = await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness');
+      const header = (await page.locator('.video-tile .video-header').textContent().catch(() => '')) ?? '';
+      return header.toLowerCase().includes('drone 2') && s === 'live';
+    }, 8_000, 300);
+
     const sample2 = await sampleVideoPerception(page, 1200);
     const headerSwitched = sample2.headerText.toLowerCase().includes('drone 2');
     const urlChanged =
@@ -170,22 +255,21 @@ export async function runVideoProbes(page: Page, ctx: ProbeContext): Promise<voi
       sample1.streamTrackId !== null &&
       sample2.streamTrackId !== null &&
       sample1.streamTrackId !== sample2.streamTrackId;
-    const chromaShifted = rgbDistance(sample1.meanRgbEnd, sample2.meanRgbEnd) > 3.5;
+    const hamming = hammingDistance(sample1.dHashEnd, sample2.dHashEnd);
+    const chromaDelta = rgbDistance(sample1.meanRgbEnd, sample2.meanRgbEnd);
+    const perceptuallyDifferent = hamming >= 4 || chromaDelta > 3.0;
 
-    const hasStreamIdentity = (sample1.streamUrlAttr !== null && sample2.streamUrlAttr !== null) || (sample1.streamTrackId !== null && sample2.streamTrackId !== null);
-    const streamActuallySwitched = hasStreamIdentity ? (urlChanged || trackChanged) : chromaShifted;
-
-    if (!headerSwitched || !streamActuallySwitched) {
+    if (!headerSwitched || sample2.canvasCaptureError || !(trackChanged || urlChanged) || !perceptuallyDifferent) {
       const shot = await safeScreenshot(page, ctx.reportDir, 'vid-drone-switch-stuck');
       ctx.recordCheck(false, {
         invariantId: 'INV-VID-DRONE-SWITCH',
         level: 2,
         category: 'Video and media',
         requirementIds: ['FR-3.1', 'FR-3.2'],
-        summary: 'Switching from Drone 1 to Drone 2 retained stale stream',
-        expected: 'Header shows Drone 2 AND stream URL/track switches to Drone 2 feed',
-        observed: `header="${sample2.headerText}", url1=${sample1.streamUrlAttr}, url2=${sample2.streamUrlAttr}, trackChanged=${trackChanged}, chromaDelta=${rgbDistance(sample1.meanRgbEnd, sample2.meanRgbEnd).toFixed(1)}`,
-        reproSteps: ['Select Drone 1 and verify stream', 'Click Drone 2', 'Compare stream URL, MediaStreamTrack ID, and RGB signature'],
+        summary: 'Switching from Drone 1 to Drone 2 retained stale stream or identical frame signature',
+        expected: 'Header shows Drone 2, track/URL switches, AND perceptual delta (dHash Hamming>=4 or RGB delta>3.0)',
+        observed: `header="${sample2.headerText}", captureErr=${sample2.canvasCaptureError}, urlChanged=${urlChanged}, trackChanged=${trackChanged}, hamming=${hamming}, chromaDelta=${chromaDelta.toFixed(1)}, url1=${sample1.streamUrlAttr}, url2=${sample2.streamUrlAttr}`,
+        reproSteps: ['Select Drone 1 and verify stream', 'Click Drone 2', 'Compare header, track/URL, 64-bit dHash, and RGB signature'],
         screenshotPath: shot,
       });
     } else {
@@ -194,29 +278,44 @@ export async function runVideoProbes(page: Page, ctx: ProbeContext): Promise<voi
   }
 
   // INV-VID-FREEZE-HONESTY
-  await page.click('[data-testid="device-row-drone-1"]').catch(() => undefined);
-  await page.waitForTimeout(2200);
-  await fetch(`${ctx.apiUrl}/api/control/fault`, {
+  await page.click('[data-testid="device-row-drone-1"]');
+  await waitForCondition(async () => {
+    const state = await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness');
+    const header = (await page.locator('.video-tile .video-header').textContent().catch(() => '')) ?? '';
+    const w = await page.evaluate(() => {
+      const el = document.querySelector('[data-testid="video-player"]');
+      return el instanceof HTMLVideoElement ? el.videoWidth : 0;
+    });
+    return header.toLowerCase().includes('drone 1') && w > 0 && state === 'live';
+  }, 12_000, 300);
+
+  await fetchControlOk(`${ctx.apiUrl}/api/control/fault`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ kind: 'video-freeze', deviceId: 'drone-1', seconds: 8 }),
+    body: JSON.stringify({ kind: 'video-freeze', deviceId: 'drone-1', seconds: 10 }),
   });
   await page.waitForTimeout(2800);
   const frozenSample = await sampleVideoPerception(page, 1200);
   const claimedLive = frozenSample.freshnessState === 'live' || /^live\b/i.test(frozenSample.freshnessPillText);
 
-  if (frozenSample.paintedFrames === 0 && claimedLive) {
+  if (
+    !frozenSample.enabled ||
+    frozenSample.videoWidth === 0 ||
+    frozenSample.freshnessState === 'unknown' ||
+    (frozenSample.paintedFrames > 2 && frozenSample.meanPixelDelta > 0.5) ||
+    (claimedLive && frozenSample.paintedFrames <= 1)
+  ) {
     const shot = await safeScreenshot(page, ctx.reportDir, 'vid-frozen-looks-live');
     ctx.recordCheck(false, {
       invariantId: 'INV-VID-FREEZE-HONESTY',
       level: 2,
       category: 'Video and media',
       requirementIds: ['NFR-8.1', 'FR-3.1'],
-      summary: 'Frozen video continued displaying Live freshness state',
-      expected: 'Freshness pill leaves Live (shows Stale or Disconnected) when frame progression halts',
-      observed: `paintedFrames=${frozenSample.paintedFrames}, meanPixelDelta=${frozenSample.meanPixelDelta}, freshness="${frozenSample.freshnessPillText}"`,
+      summary: 'Video freeze probe failed: player crashed, fault did not freeze stream, or frozen feed claimed Live',
+      expected: 'Player stays mounted (width>0), fault freezes frames (paintedFrames<=1), and freshness pill leaves Live',
+      observed: `enabled=${frozenSample.enabled}, width=${frozenSample.videoWidth}, paintedFrames=${frozenSample.paintedFrames}, meanPixelDelta=${frozenSample.meanPixelDelta}, freshness=${frozenSample.freshnessState} ("${frozenSample.freshnessPillText}")`,
       reproSteps: [
-        'Inject video-freeze fault on drone-1 for 8s',
+        'Inject video-freeze fault on drone-1 for 10s',
         'Wait 2.8s and sample pixel delta over 1.2s',
         'Inspect [data-testid="video-freshness-pill"]',
       ],
@@ -227,6 +326,135 @@ export async function runVideoProbes(page: Page, ctx: ProbeContext): Promise<voi
     ctx.recordCheck(true);
   }
 
-  await fetch(`${ctx.apiUrl}/api/control/fault`, { method: 'DELETE' }).catch(() => undefined);
-  await page.waitForTimeout(1500);
+  await fetchControlOk(`${ctx.apiUrl}/api/control/fault`, { method: 'DELETE' });
+  const freezeRecovered = await waitForCondition(async () => {
+    const state = await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness');
+    return state === 'live';
+  }, 15_000, 300);
+  if (!freezeRecovered) {
+    const shot = await safeScreenshot(page, ctx.reportDir, 'vid-freeze-recovery');
+    ctx.recordCheck(false, {
+      invariantId: 'INV-VID-FREEZE-HONESTY',
+      level: 2,
+      category: 'Video and media',
+      requirementIds: ['NFR-8.1', 'FR-3.1'],
+      summary: 'Video feed did not recover to Live within 15s after clearing video-freeze fault',
+      expected: 'freshnessState=live within 15s',
+      observed: (await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness')) ?? 'missing',
+      reproSteps: ['Clear video-freeze fault', 'Poll video freshness pill up to 15s'],
+      screenshotPath: shot,
+    });
+  } else {
+    ctx.recordCheck(true);
+  }
+
+  // video-stutter probe
+  await fetchControlOk(`${ctx.apiUrl}/api/control/fault`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ kind: 'video-stutter', deviceId: 'drone-1', seconds: 14 }),
+  });
+  const stutterLeftLive = await waitForCondition(async () => {
+    const state = await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness');
+    return state === 'delayed' || state === 'stale';
+  }, 13_000, 350);
+  const stutterState = (await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness')) ?? 'unknown';
+  if (!stutterLeftLive) {
+    const shot = await safeScreenshot(page, ctx.reportDir, 'vid-stutter-looks-live');
+    ctx.recordCheck(false, {
+      invariantId: 'INV-VID-STUTTER-HONESTY',
+      level: 2,
+      category: 'Video and media',
+      requirementIds: ['NFR-8.1', 'FR-3.1'],
+      summary: 'Stuttering video stream stayed Live instead of degrading to Delayed/Stale',
+      expected: 'delayed or stale',
+      observed: stutterState,
+      reproSteps: ['Inject video-stutter fault on drone-1 for 14s', 'Inspect [data-testid="video-freshness-pill"]'],
+      screenshotPath: shot,
+    });
+  } else {
+    ctx.recordCheck(true);
+  }
+  await fetchControlOk(`${ctx.apiUrl}/api/control/fault`, { method: 'DELETE' });
+  const stutterRecovered = await waitForCondition(async () => {
+    const state = await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness');
+    return state === 'live';
+  }, 15_000, 300);
+  if (!stutterRecovered) {
+    const shot = await safeScreenshot(page, ctx.reportDir, 'vid-stutter-recovery');
+    ctx.recordCheck(false, {
+      invariantId: 'INV-VID-STUTTER-HONESTY',
+      level: 2,
+      category: 'Video and media',
+      requirementIds: ['NFR-8.1', 'FR-3.1'],
+      summary: 'Video feed did not recover to Live within 15s after clearing video-stutter fault',
+      expected: 'live',
+      observed: (await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness')) ?? 'missing',
+      reproSteps: ['Clear video-stutter fault', 'Poll video freshness pill up to 15s'],
+      screenshotPath: shot,
+    });
+  } else {
+    ctx.recordCheck(true);
+  }
+
+  // video-degrade probe
+  await fetchControlOk(`${ctx.apiUrl}/api/control/fault`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ kind: 'video-degrade', deviceId: 'drone-1', seconds: 22 }),
+  });
+  const degradeHit = await waitForCondition(async () => {
+    const state = await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness');
+    const width = await page.evaluate(() => {
+      const el = document.querySelector('[data-testid="video-player"]');
+      return el instanceof HTMLVideoElement ? el.videoWidth : 0;
+    });
+    return width > 0 && width <= 360 && (state === 'delayed' || state === 'stale');
+  }, 22_000, 350);
+  const degradeSample = await page.evaluate(() => {
+    const el = document.querySelector('[data-testid="video-player"]');
+    const pill = document.querySelector('[data-testid="video-freshness-pill"]');
+    return {
+      width: el instanceof HTMLVideoElement ? el.videoWidth : 0,
+      height: el instanceof HTMLVideoElement ? el.videoHeight : 0,
+      state: pill?.getAttribute('data-freshness') ?? 'unknown',
+    };
+  });
+  if (!degradeHit) {
+    const shot = await safeScreenshot(page, ctx.reportDir, 'vid-degrade-looks-live');
+    ctx.recordCheck(false, {
+      invariantId: 'INV-VID-DEGRADE-HONESTY',
+      level: 2,
+      category: 'Video and media',
+      requirementIds: ['NFR-8.1', 'FR-3.1'],
+      summary: 'Degraded low-resolution stream stayed Live or did not report reduced resolution',
+      expected: 'width <= 360 AND freshness in [delayed, stale]',
+      observed: `${degradeSample.width}x${degradeSample.height}, freshness=${degradeSample.state}`,
+      reproSteps: ['Inject video-degrade fault on drone-1 for 22s', 'Inspect video dimensions and freshness pill'],
+      screenshotPath: shot,
+    });
+  } else {
+    ctx.recordCheck(true);
+  }
+  await fetchControlOk(`${ctx.apiUrl}/api/control/fault`, { method: 'DELETE' });
+  const degradeRecovered = await waitForCondition(async () => {
+    const state = await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness');
+    return state === 'live';
+  }, 25_000, 300);
+  if (!degradeRecovered) {
+    const shot = await safeScreenshot(page, ctx.reportDir, 'vid-degrade-recovery');
+    ctx.recordCheck(false, {
+      invariantId: 'INV-VID-DEGRADE-HONESTY',
+      level: 2,
+      category: 'Video and media',
+      requirementIds: ['NFR-8.1', 'FR-3.1'],
+      summary: 'Video feed did not recover to Live within 25s after clearing video-degrade fault',
+      expected: 'live',
+      observed: (await page.locator('[data-testid="video-freshness-pill"]').getAttribute('data-freshness')) ?? 'missing',
+      reproSteps: ['Clear video-degrade fault', 'Poll video freshness pill up to 25s'],
+      screenshotPath: shot,
+    });
+  } else {
+    ctx.recordCheck(true);
+  }
 }

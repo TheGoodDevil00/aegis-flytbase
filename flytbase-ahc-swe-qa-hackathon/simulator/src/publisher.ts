@@ -4,6 +4,8 @@ import type { PublishMessage } from '@cockpit/protocol';
 
 export class Publisher {
   private socket: Socket;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private closed = false;
 
   constructor(backendUrl: string, secret: string) {
     this.socket = io(`${backendUrl}/sim`, {
@@ -13,14 +15,26 @@ export class Publisher {
       reconnectionDelayMax: 5000,
       transports: ['websocket'],
     });
+    const scheduleReconnect = (delayMs: number) => {
+      if (this.closed) return;
+      if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        if (!this.closed && !this.socket.connected) this.socket.connect();
+      }, delayMs);
+    };
     this.socket.on('connect', () => {
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
       this.justConnected = true;
       console.log(`[simulator] connected to backend ${backendUrl}/sim`);
     });
     this.socket.on('disconnect', (reason) => {
       console.log(`[simulator] disconnected from backend: ${reason}`);
       // socket.io does not auto-reconnect after a server-side disconnect (fault injection, restarts).
-      if (reason === 'io server disconnect') setTimeout(() => this.socket.connect(), 1000);
+      if (reason === 'io server disconnect') scheduleReconnect(1000);
     });
     let lastErr = '';
     this.socket.on('connect_error', (err) => {
@@ -29,7 +43,7 @@ export class Publisher {
         console.warn(`[simulator] backend connect error: ${err.message} (retrying)`);
       }
       // Middleware rejections (backend refusing the simulator) do not auto-retry.
-      if (!this.socket.active) setTimeout(() => this.socket.connected || this.socket.connect(), 2000);
+      if (!this.socket.active) scheduleReconnect(2000);
     });
   }
 
@@ -52,6 +66,11 @@ export class Publisher {
   }
 
   close(): void {
+    this.closed = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this.socket.close();
   }
 }

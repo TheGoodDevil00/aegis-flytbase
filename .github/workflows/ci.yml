@@ -52,10 +52,10 @@ jobs:
           npx tsc -p qa-harness/tsconfig.json --noEmit
 
       - name: Validate Docker Compose configuration
-        run: docker compose config -q
+        run: docker compose -f docker-compose.yml config -q
 
   e2e:
-    name: Docker Compose + Blind Verify + 8-Bug Matrix
+    name: Production Docker Compose + 9-Scenario Blind Matrix
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -71,6 +71,12 @@ jobs:
           cache: npm
           cache-dependency-path: flytbase-ahc-swe-qa-hackathon/qa-harness/package-lock.json
 
+      - name: Cache Playwright Chromium browser
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('flytbase-ahc-swe-qa-hackathon/qa-harness/package-lock.json') }}
+
       - name: Install qa-harness and Chromium with system deps
         working-directory: flytbase-ahc-swe-qa-hackathon/qa-harness
         run: |
@@ -78,10 +84,10 @@ jobs:
           npx playwright install --with-deps chromium
           npm run typecheck
 
-      - name: Boot Docker Compose stack
-        run: docker compose up --build -d
+      - name: Boot production Docker Compose stack
+        run: docker compose -f docker-compose.yml up --build -d
 
-      - name: Wait for backend, simulator, video, and frontend health
+      - name: Wait for backend, simulator, video, and production frontend health
         run: |
           echo "Waiting for backend (/api/health -> simulator=connected, video=up) and frontend (:4010)..."
           for i in $(seq 1 60); do
@@ -89,46 +95,39 @@ jobs:
             fe=$(curl -sf -o /dev/null -w "%{http_code}" http://localhost:4010 || true)
             echo "[$i/60] health=${health:-unreachable} frontend=${fe:-down}"
             if echo "$health" | grep -q '"simulator":"connected"' && echo "$health" | grep -q '"video":"up"' && [ "$fe" = "200" ]; then
-              echo "All services healthy!"
+              echo "All production services healthy!"
               exit 0
             fi
             sleep 3
           done
           echo "Timed out waiting for services"
-          docker compose ps
-          docker compose logs --tail=120
+          docker compose -f docker-compose.yml ps
+          docker compose -f docker-compose.yml logs --tail=120
           exit 1
 
-      - name: Run blind baseline verification (npm run verify)
+      - name: Run 9-scenario blind mutation-catch matrix (baseline + 8 bugs)
         working-directory: flytbase-ahc-swe-qa-hackathon/qa-harness
         env:
           APP_URL: http://localhost:4010
           API_URL: http://localhost:4000
         run: |
           npm run bug -- clear
-          npm run verify
+          npm run matrix
 
-      - name: Run full 8-bug blind mutation-catch matrix (npm run matrix)
-        working-directory: flytbase-ahc-swe-qa-hackathon/qa-harness
-        env:
-          APP_URL: http://localhost:4010
-          API_URL: http://localhost:4000
-        run: npm run matrix
-
-      - name: Print matrix and report summaries
+      - name: Print matrix and baseline report summaries
         if: always()
         working-directory: flytbase-ahc-swe-qa-hackathon/qa-harness
         run: |
           echo "=== BASELINE REPORT ==="
-          cat reports/latest/report.md 2>/dev/null || echo "(missing)"
+          cat reports/matrix-baseline/report.md 2>/dev/null || echo "(missing)"
           echo "=== MATRIX SUMMARY ==="
           cat reports/matrix-summary.md 2>/dev/null || echo "(missing)"
 
       - name: Dump Docker Compose logs on failure
         if: failure()
         run: |
-          docker compose ps
-          docker compose logs --tail=200
+          docker compose -f docker-compose.yml ps
+          docker compose -f docker-compose.yml logs --tail=200
 
       - name: Upload QA reports and screenshots
         if: always()
@@ -141,4 +140,4 @@ jobs:
 
       - name: Tear down Docker Compose stack
         if: always()
-        run: docker compose down -v
+        run: docker compose -f docker-compose.yml down -v

@@ -51,6 +51,9 @@ export function JoinIncidentPage() {
   const [name, setName] = useState('');
   const [role, setRole] = useState<AgencyRole>('fire');
   const [presetId, setPresetId] = useState<string>('main_gate');
+  const [deviceCoords, setDeviceCoords] = useState<GeoPoint | null>(null);
+  const [gpsStatus, setGpsStatus] = useState<string | null>(null);
+  const [gpsError, setGpsError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [flags, setFlags] = useState<BugId[]>([]);
@@ -75,6 +78,27 @@ export function JoinIncidentPage() {
 
   const doubleJoinBug = flags.includes('BUG-L1-DOUBLE-JOIN');
 
+  const handleUseDeviceGps = () => {
+    setGpsError(null);
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      setGpsError('Device location is unavailable in this browser');
+      return;
+    }
+    setGpsStatus('Locating device…');
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const coords: GeoPoint = { latitude: pos.coords.latitude, longitude: pos.coords.longitude };
+        setDeviceCoords(coords);
+        setGpsStatus(`GPS acquired: ${coords.latitude.toFixed(5)}, ${coords.longitude.toFixed(5)}`);
+      },
+      (err) => {
+        setGpsStatus(null);
+        setGpsError(err.message || 'Location permission denied — using site preset');
+      },
+      { enableHighAccuracy: true, timeout: 8000 },
+    );
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = name.trim();
@@ -98,7 +122,7 @@ export function JoinIncidentPage() {
         incident: IncidentRecord;
         participant: Participant;
         participantToken: string;
-        reviewToken: string;
+        reviewToken: string | null;
       }>(`/api/incidents/join/${encodeURIComponent(joinToken)}`, {
         method: 'POST',
         body: {
@@ -106,7 +130,7 @@ export function JoinIncidentPage() {
           role,
           deviceMode,
           clientJoinKey: doubleJoinBug ? undefined : getJoinKey(joinToken),
-          location: preset?.coords ?? undefined,
+          location: deviceCoords ?? preset?.coords ?? undefined,
         },
       });
 
@@ -117,7 +141,7 @@ export function JoinIncidentPage() {
       saveIncidentSession({
         incidentId: res.incident.id,
         participantToken: res.participantToken,
-        reviewToken: res.reviewToken,
+        reviewToken: res.reviewToken ?? undefined,
         participantId: res.participant.id,
         joinToken,
       });
@@ -205,20 +229,32 @@ export function JoinIncidentPage() {
 
         <div className="field-group">
           <label htmlFor="join-loc">Initial position</label>
-          <select
-            id="join-loc"
-            className="field-select"
-            style={{ minHeight: 44 }}
-            data-testid={TESTIDS.joinLocationPreset}
-            value={presetId}
-            onChange={(e) => setPresetId(e.target.value)}
-          >
-            {JOIN_LOCATION_PRESETS.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.label}
-              </option>
-            ))}
-          </select>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <select
+              id="join-loc"
+              className="field-select"
+              style={{ minHeight: 44, flex: 1 }}
+              data-testid={TESTIDS.joinLocationPreset}
+              value={presetId}
+              onChange={(e) => {
+                setPresetId(e.target.value);
+                setDeviceCoords(null);
+                setGpsStatus(null);
+                setGpsError(null);
+              }}
+            >
+              {JOIN_LOCATION_PRESETS.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.label}
+                </option>
+              ))}
+            </select>
+            <button type="button" className="btn btn-small" style={{ minHeight: 44, whiteSpace: 'nowrap' }} onClick={handleUseDeviceGps}>
+              Use device GPS
+            </button>
+          </div>
+          {gpsStatus && <div className="muted mono" style={{ fontSize: 11 }}>{gpsStatus}</div>}
+          {gpsError && <div style={{ color: 'var(--caution-30)', fontSize: 11 }}>{gpsError}</div>}
         </div>
 
         {submitError && <div style={{ color: 'var(--error-50)', fontSize: 12 }}>{submitError}</div>}

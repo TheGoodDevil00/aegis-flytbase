@@ -38,6 +38,7 @@ export interface VideoPerceptionSample {
   headerText: string;
   freshnessPillText: string;
   freshnessState: string;
+  canvasCaptureError: boolean;
 }
 
 export interface SymbolicGuiSnapshot {

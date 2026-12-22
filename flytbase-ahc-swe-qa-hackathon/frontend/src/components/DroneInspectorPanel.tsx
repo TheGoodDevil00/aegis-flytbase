@@ -6,11 +6,22 @@ import { formatFreshnessDetail, humanizeKey } from '../utils/freshness';
 import { FreshnessPill } from './FreshnessPill';
 
 const STANDARD_SHOWN_ATTRS = new Set(['global_position', 'attitude', 'battery', 'flight_status', 'heartbeat', 'video', 'dock']);
+const KNOWN_ATTR_KEYS: Record<string, Set<string>> = {
+  global_position: new Set(['position', 'speed', 'home_position', 'timestamp']),
+  attitude: new Set(['roll', 'pitch', 'yaw']),
+  battery: new Set(['percent', 'voltage', 'temperature', 'remaining_flight_time']),
+  flight_status: new Set(['flight_status', 'mode', 'in_air', 'armed']),
+  heartbeat: new Set(['connected', 'system_time', 'device_heartbeat_timestamp']),
+};
 
 function formatUnknownValue(val: unknown): string {
   if (val === null || val === undefined) return '—';
   if (typeof val === 'boolean') return val ? 'Yes' : 'No';
-  if (typeof val === 'number') return Number.isInteger(val) ? String(val) : val.toFixed(2);
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return '—';
+    if (Number.isInteger(val)) return String(val);
+    return Math.abs(val) < 0.1 && val !== 0 ? val.toPrecision(3) : String(Number(val.toFixed(2)));
+  }
   if (typeof val === 'string') return val;
   if (Array.isArray(val)) return val.map(formatUnknownValue).join(', ');
   return JSON.stringify(val);
@@ -43,8 +54,6 @@ export function DroneInspectorPanel({ now, viewerConnected, allowedDroneIds }: D
   const select = useTelemetryStore((s) => s.select);
   const panTo = useTelemetryStore((s) => s.panTo);
   const data = useTelemetryStore((s) => s.data);
-  const meta = useTelemetryStore((s) => s.meta);
-  const dynamicData = useTelemetryStore((s) => s.dynamicData);
   const runtimeFlags = useIncidentStore((s) => s.__runtimeFlags);
 
   const bypassHonesty = runtimeFlags.has('BUG-L2-FROZEN-LOOKS-LIVE');
@@ -53,11 +62,15 @@ export function DroneInspectorPanel({ now, viewerConnected, allowedDroneIds }: D
   );
   const activeDrone = drones.find((d) => d.id === selectedId) ?? drones[0];
   const droneId = activeDrone?.id;
-  const dd = droneId ? data[droneId] : undefined;
+
+  const dd = useTelemetryStore((s) => (droneId ? s.data[droneId] : undefined));
+  const droneMeta = useTelemetryStore((s) => (droneId ? s.meta[droneId] : undefined));
+  const droneDyn = useTelemetryStore((s) => (droneId ? s.dynamicData[droneId] : undefined));
+
   const pos = dd?.global_position;
   const battery = dd?.battery;
   const flightStatus = dd?.flight_status?.flight_status ?? 'unknown';
-  const posMeta = droneId ? meta[droneId]?.global_position ?? meta[droneId]?.heartbeat : undefined;
+  const posMeta = droneMeta?.global_position ?? droneMeta?.heartbeat;
 
   const freshness = bypassHonesty && dd
     ? 'live'
@@ -71,13 +84,21 @@ export function DroneInspectorPanel({ now, viewerConnected, allowedDroneIds }: D
       });
   const detail = formatFreshnessDetail(freshness, posMeta?.receivedAt ?? null, now, posMeta?.lagMs);
 
-  const droneDyn = droneId ? dynamicData[droneId] ?? {} : {};
-  const extraAttrs = Object.entries(droneDyn).filter(([attr]) => !STANDARD_SHOWN_ATTRS.has(attr));
-  const extraBatteryFields = droneDyn.battery
-    ? Object.entries(droneDyn.battery).filter(
-        ([k]) => !['percent', 'voltage', 'temperature', 'remaining_flight_time'].includes(k),
-      )
-    : [];
+  const dynMap = droneDyn ?? {};
+  const extraAttrs = Object.entries(dynMap).filter(([attr]) => !STANDARD_SHOWN_ATTRS.has(attr));
+  const extraStandardGroups: Array<{ attr: string; label: string; entries: Array<[string, unknown]> }> = [];
+  for (const [attr, knownKeys] of Object.entries(KNOWN_ATTR_KEYS)) {
+    const obj = dynMap[attr];
+    if (!obj) continue;
+    const extras = Object.entries(obj).filter(([k]) => !knownKeys.has(k));
+    if (extras.length > 0) {
+      extraStandardGroups.push({
+        attr,
+        label: `${humanizeKey(attr)} details`,
+        entries: extras,
+      });
+    }
+  }
 
   return (
     <section className="panel">
@@ -106,6 +127,7 @@ export function DroneInspectorPanel({ now, viewerConnected, allowedDroneIds }: D
               }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
                   select(d.id, runtimeFlags);
                   panTo(d.id);
                 }
@@ -170,28 +192,54 @@ export function DroneInspectorPanel({ now, viewerConnected, allowedDroneIds }: D
 
           <div className="dyn-section" data-testid={TESTIDS.dynamicTelemetrySection}>
             <h2>Extended fields</h2>
-            {extraAttrs.length === 0 && extraBatteryFields.length === 0 ? (
+            {extraAttrs.length === 0 && extraStandardGroups.length === 0 ? (
               <div className="muted" style={{ fontSize: 12 }}>
                 No extra sensor feeds reported
               </div>
             ) : (
               <>
-                {extraBatteryFields.length > 0 && (
-                  <div className="dyn-group">
-                    <div className="dyn-group-title">Battery details</div>
-                    {extraBatteryFields.map(([k, v]) => (
-                      <div className="dyn-kv" key={k}>
-                        <span className="dyn-k">{humanizeKey(k)}</span>
-                        <span className="dyn-v">{formatUnknownValue(v)}</span>
+                {extraStandardGroups.map((grp) => {
+                  const am = droneMeta?.[grp.attr];
+                  const af = evaluateFreshness({
+                    now,
+                    viewerConnected,
+                    available: true,
+                    lastReceivedAt: am?.receivedAt ?? null,
+                    lastLagMs: am?.lagMs,
+                    kind: 'telemetry',
+                  });
+                  return (
+                    <div className="dyn-group" key={grp.attr}>
+                      <div className="dyn-group-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <span>{grp.label}</span>
+                        <span className={`muted`} style={{ fontSize: 10 }}>{af === 'live' ? 'Live' : 'Stale'}</span>
                       </div>
-                    ))}
-                  </div>
-                )}
+                      {grp.entries.map(([k, v]) => (
+                        <div className="dyn-kv" key={k}>
+                          <span className="dyn-k">{humanizeKey(k)}</span>
+                          <span className="dyn-v">{formatUnknownValue(v)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  );
+                })}
                 {extraAttrs.map(([attr, fields]) => {
                   const pairs = renderDynamicObject(fields);
+                  const am = droneMeta?.[attr];
+                  const af = evaluateFreshness({
+                    now,
+                    viewerConnected,
+                    available: true,
+                    lastReceivedAt: am?.receivedAt ?? null,
+                    lastLagMs: am?.lagMs,
+                    kind: 'telemetry',
+                  });
                   return (
                     <div className="dyn-group" key={attr}>
-                      <div className="dyn-group-title">{humanizeKey(attr)}</div>
+                      <div className="dyn-group-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <span>{humanizeKey(attr)}</span>
+                        <span className="muted" style={{ fontSize: 10 }}>{af === 'live' ? 'Live' : 'Stale'}</span>
+                      </div>
                       {pairs.map((row) => (
                         <div className="dyn-kv" key={row.key}>
                           <span className="dyn-k">{row.key}</span>

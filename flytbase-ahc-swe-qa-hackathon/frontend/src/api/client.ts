@@ -5,6 +5,7 @@ export interface ApiOptions {
   method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
   body?: unknown;
   token?: string | null;
+  timeoutMs?: number;
 }
 
 type FlagsListener = (flags: BugId[]) => void;
@@ -24,6 +25,7 @@ export class ApiError extends Error {
     message?: string,
   ) {
     super(message ?? code);
+    this.name = 'ApiError';
   }
 }
 
@@ -31,10 +33,17 @@ export async function apiFetch<T = unknown>(path: string, opts: ApiOptions = {})
   const headers: Record<string, string> = {};
   if (opts.body !== undefined) headers['content-type'] = 'application/json';
   if (opts.token) headers.authorization = `Bearer ${opts.token}`;
+  const timeoutMs = opts.timeoutMs ?? 10_000;
+  const signal =
+    typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(timeoutMs)
+      : undefined;
+
   const res = await fetch(`${config.apiUrl}${path}`, {
     method: opts.method ?? 'GET',
     headers,
     body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+    ...(signal ? { signal } : {}),
   });
 
   const rawFlags = res.headers?.get?.(RUNTIME_FLAGS_HEADER);
@@ -44,6 +53,10 @@ export async function apiFetch<T = unknown>(path: string, opts: ApiOptions = {})
       .map((s) => s.trim())
       .filter(Boolean) as BugId[];
     for (const cb of flagsListeners) cb(parsed);
+  }
+
+  if (res.status === 204) {
+    return undefined as T;
   }
 
   let json: (T & { error?: string; message?: string }) | undefined;

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { DeviceInfo, IncidentRecord, Participant } from '@cockpit/protocol';
 import { apiFetch } from '../api/client';
 import { saveIncidentSession } from '../store/incident.store';
@@ -22,6 +22,14 @@ export function StartIncidentModal({ devices, onClose, onCreated }: StartInciden
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
   const toggleDrone = (id: string) => {
     setSelectedDrones((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
@@ -32,10 +40,13 @@ export function StartIncidentModal({ devices, onClose, onCreated }: StartInciden
       setError('Incident title is required');
       return;
     }
+    if (drones.length > 0 && selectedDrones.length === 0) {
+      setError('Select at least one drone to assign');
+      return;
+    }
     setSubmitting(true);
     setError(null);
     try {
-      const assigned = selectedDrones.length > 0 ? selectedDrones : drones.map((d) => d.id);
       const res = await apiFetch<{
         incident: IncidentRecord;
         participant: Participant;
@@ -52,7 +63,7 @@ export function StartIncidentModal({ devices, onClose, onCreated }: StartInciden
           ownerName: ownerName.trim() || 'Incident Commander',
           ownerRole: 'drone_ops',
           location: SITE_HOME_DEFAULT,
-          assignedDroneIds: assigned,
+          assignedDroneIds: selectedDrones,
         },
       });
       saveIncidentSession({
@@ -71,7 +82,16 @@ export function StartIncidentModal({ devices, onClose, onCreated }: StartInciden
   };
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Start incident" data-testid={TESTIDS.startIncidentModal}>
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Start incident"
+      data-testid={TESTIDS.startIncidentModal}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
       <form className="modal-card" onSubmit={handleSubmit}>
         <div className="modal-header">
           <h3>Start incident</h3>

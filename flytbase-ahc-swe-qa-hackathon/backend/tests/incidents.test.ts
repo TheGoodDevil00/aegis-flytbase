@@ -372,9 +372,264 @@ describe('incident lifecycle, security, real-time sync, and immutable review', (
       .send({ clientMsgId: 'after-leave', scope: 'everyone', text: 'Should fail' });
     expect(postLeaveWrite.status).toBe(403);
 
-    const postLeaveReview = await request(app.app)
+    const postLeaveReviewActive = await request(app.app)
       .get(`/api/incidents/${inc.body.incident.id}/review`)
       .set('authorization', `Bearer ${fireTok}`);
-    expect(postLeaveReview.status).toBe(200);
+    expect(postLeaveReviewActive.status).toBe(403);
+
+    // Owner cannot leave active incident directly (must handover or close)
+    const ownerLeave = await request(app.app)
+      .post(`/api/incidents/${inc.body.incident.id}/leave`)
+      .set('authorization', `Bearer ${inc.body.participantToken}`);
+    expect(ownerLeave.status).toBe(409);
+    expect(ownerLeave.body.error).toBe('owner_must_handover_or_close');
+
+    // Close incident -> left participant can now read immutable review
+    await request(app.app)
+      .post(`/api/incidents/${inc.body.incident.id}/close`)
+      .set('authorization', `Bearer ${inc.body.ownerToken}`);
+    const postLeaveReviewClosed = await request(app.app)
+      .get(`/api/incidents/${inc.body.incident.id}/review`)
+      .set('authorization', `Bearer ${fireTok}`);
+    expect(postLeaveReviewClosed.status).toBe(200);
+  });
+
+  it('blocks privilege escalation after incident:leave, blocks devices topic, and handles null socket payloads', async () => {
+    const sim = await connect({ secret: SIM_SECRET }, '/sim');
+    sim.emit('publish', {
+      topic: 'devices',
+      payload: [
+        { id: 'drone-1', type: 'drone', name: 'Drone 1', dockId: 'dock-1' },
+        { id: 'drone-2', type: 'drone', name: 'Drone 2', dockId: 'dock-2' },
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    const inc = await request(app.app).post('/api/incidents').send({
+      title: 'Escalation Test',
+      location: { latitude: 18.56, longitude: 73.69 },
+      assignedDroneIds: ['drone-1'],
+    });
+    const join = await request(app.app).post(`/api/incidents/join/${inc.body.joinToken}`).send({
+      name: 'External Unit',
+      role: 'fire',
+      deviceMode: 'field',
+    });
+    expect(join.body.reviewToken).toBeNull();
+    const fireTok = join.body.participantToken as string;
+
+    const sock = await connect({ incidentToken: fireTok });
+
+    // Null payload must not crash server
+    sock.emit(CLIENT_EVENTS.SUBSCRIBE, null);
+    sock.emit(CLIENT_EVENTS.SUBSCRIBE_DEVICE, null);
+
+    // Non-telemetry 'devices' topic blocked for incident-scoped socket
+    const leaked: unknown[] = [];
+    sock.on('devices', (p: unknown) => leaked.push(p));
+    sock.on(CLIENT_EVENTS.DEVICE_TELEMETRY, (p: unknown) => leaked.push(p));
+    sock.emit(CLIENT_EVENTS.SUBSCRIBE, { topic: 'devices' });
+    await new Promise((r) => setTimeout(r, 30));
+    sim.emit('publish', { topic: 'devices', payload: [{ id: 'drone-2', type: 'drone', name: 'Drone 2', dockId: 'dock-2' }] });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(leaked).toHaveLength(0);
+
+    // Leave incident room over socket, then try escalating to unassigned drone-2 + command
+    sock.emit(INCIDENT_SOCKET_EVENTS.LEAVE_ROOM);
+    await new Promise((r) => setTimeout(r, 40));
+
+    sock.emit(CLIENT_EVENTS.SUBSCRIBE_DEVICE, { orgId: 'flytbase', deviceId: 'drone-2' });
+    await new Promise((r) => setTimeout(r, 30));
+    sim.emit('publish', {
+      topic: topic('flytbase', 'drone-2', 'flight_status'),
+      payload: { flight_status: 'in_flight', timestamp: Date.now() },
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(leaked).toHaveLength(0);
+
+    const escCmdAck = await new Promise<{ ok: boolean; error?: string }>((r) =>
+      sock.emit(CLIENT_EVENTS.COMMAND, { deviceId: 'drone-2', type: 'takeoff' }, r),
+    );
+    expect(escCmdAck.ok).toBe(false);
+
+    sock.close();
+    sim.close();
+  });
+
+  it('enforces 3-way confidentiality, disconnect on /leave, idempotency isolation, same-name join safety, and input validation', async () => {
+    const inc = await request(app.app).post('/api/incidents').send({
+      title: 'Confidentiality Check',
+      location: { latitude: 18.56, longitude: 73.69 },
+      assignedDroneIds: ['drone-1'],
+    });
+    const incId = inc.body.incident.id as string;
+    const joinTok = inc.body.joinToken as string;
+
+    // Two distinct users with identical name+role and different clientJoinKeys
+    const [u1, u2] = await Promise.all([
+      request(app.app).post(`/api/incidents/join/${joinTok}`).send({ name: 'Unit 1', role: 'fire', deviceMode: 'field', clientJoinKey: 'k-alpha' }),
+      request(app.app).post(`/api/incidents/join/${joinTok}`).send({ name: 'Unit 1', role: 'fire', deviceMode: 'field', clientJoinKey: 'k-beta' }),
+    ]);
+    expect(u1.body.participant.id).not.toBe(u2.body.participant.id);
+    expect(u1.body.participantToken).not.toBe(u2.body.participantToken);
+
+    const medicJoin = await request(app.app).post(`/api/incidents/join/${joinTok}`).send({ name: 'Medic One', role: 'paramedics', deviceMode: 'field' });
+    const fireTok = u1.body.participantToken as string;
+    const fire2Tok = u2.body.participantToken as string;
+    const medicTok = medicJoin.body.participantToken as string;
+
+    const medicSock = await connect({ incidentToken: medicTok });
+    const medicEvents: Array<{ type: string; summary?: string; payload?: Record<string, unknown> }> = [];
+    medicSock.on(INCIDENT_SOCKET_EVENTS.AUDIT_EVENT, (evt: { type: string; summary?: string; payload?: Record<string, unknown> }) => medicEvents.push(evt));
+
+    // Fire sends team + direct messages using SAME clientMsgId across two responders
+    const mA = await request(app.app)
+      .post(`/api/incidents/${incId}/messages`)
+      .set('authorization', `Bearer ${fireTok}`)
+      .send({ clientMsgId: 'same-id', scope: 'team', targetRole: 'fire', text: 'Secret fire team plan' });
+    const mB = await request(app.app)
+      .post(`/api/incidents/${incId}/messages`)
+      .set('authorization', `Bearer ${fire2Tok}`)
+      .send({ clientMsgId: 'same-id', scope: 'direct', targetParticipantId: u1.body.participant.id, text: 'Secret direct note' });
+    expect(mA.status).toBe(201);
+    expect(mB.status).toBe(201);
+    expect(mA.body.message.id).not.toBe(mB.body.message.id);
+    await new Promise((r) => setTimeout(r, 60));
+
+    // (a) Medic REST state hides messages AND recentEvents plaintext
+    const medicState = await request(app.app).get(`/api/incidents/${incId}`).set('authorization', `Bearer ${medicTok}`);
+    expect(medicState.status).toBe(200);
+    expect(JSON.stringify(medicState.body.messages)).not.toContain('Secret fire team plan');
+    expect(JSON.stringify(medicState.body.messages)).not.toContain('Secret direct note');
+    expect(JSON.stringify(medicState.body.recentEvents)).not.toContain('Secret fire team plan');
+    expect(JSON.stringify(medicState.body.recentEvents)).not.toContain('Secret direct note');
+
+    // (b) Medic socket events did not receive plaintext
+    expect(JSON.stringify(medicEvents)).not.toContain('Secret fire team plan');
+    expect(JSON.stringify(medicEvents)).not.toContain('Secret direct note');
+
+    // (c) Medic cannot read active incident review
+    expect((await request(app.app).get(`/api/incidents/${incId}/review`).set('authorization', `Bearer ${medicTok}`)).status).toBe(403);
+
+    // Input validation checks
+    const badSvg = await request(app.app)
+      .post(`/api/incidents/${incId}/observations`)
+      .set('authorization', `Bearer ${fireTok}`)
+      .send({
+        clientObsId: 'obs-svg',
+        caption: 'Bad svg',
+        category: 'hazard',
+        coordinates: { latitude: 18.56, longitude: 73.69 },
+        mediaDataUrl: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=',
+      });
+    expect(badSvg.status).toBe(400);
+
+    const badLat = await request(app.app)
+      .post(`/api/incidents/${incId}/annotations`)
+      .set('authorization', `Bearer ${fireTok}`)
+      .send({
+        kind: 'pin',
+        label: 'Out of bounds',
+        geometry: { type: 'Point', coordinates: { latitude: 999, longitude: 73.69 } },
+      });
+    expect(badLat.status).toBe(400);
+
+    const badUrgent = await request(app.app)
+      .post(`/api/incidents/${incId}/messages`)
+      .set('authorization', `Bearer ${medicTok}`)
+      .send({ clientMsgId: 'u-bad', scope: 'everyone', priority: 'urgent_order', text: 'Unauthorized urgent' });
+    expect(badUrgent.status).toBe(403);
+
+    const queryTokNonReview = await request(app.app).get(`/api/incidents/${incId}?token=${medicTok}`);
+    expect(queryTokNonReview.status).toBe(401);
+
+    // /leave disconnects live socket and blocks sync_since
+    const fireSock = await connect({ incidentToken: fireTok });
+    const leaveDisconnected = new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => resolve(false), 1500);
+      fireSock.on('disconnect', () => {
+        clearTimeout(timer);
+        resolve(true);
+      });
+    });
+    const leaveRes = await request(app.app).post(`/api/incidents/${incId}/leave`).set('authorization', `Bearer ${fireTok}`);
+    expect(leaveRes.status).toBe(200);
+    expect(await leaveDisconnected).toBe(true);
+    fireSock.close();
+
+    // Verify sync_since denied after /leave
+    const rejoined = await new Promise<boolean>((resolve) => {
+      const s = ioc(baseUrl, { auth: { incidentToken: fireTok }, transports: ['websocket'], reconnection: false });
+      const timer = setTimeout(() => {
+        s.close();
+        resolve(false);
+      }, 1000);
+      s.on('disconnect', () => {
+        clearTimeout(timer);
+        s.close();
+        resolve(true);
+      });
+    });
+    expect(rejoined).toBe(true);
+
+    medicSock.close();
+  });
+
+  it('preserves backend audit timeline under socket-drop 100% and receivedAt under socket-delay', async () => {
+    const sim = await connect({ secret: SIM_SECRET }, '/sim');
+    const inc = await request(app.app).post('/api/incidents').send({
+      title: 'Fault Audit Integrity',
+      location: { latitude: 18.56, longitude: 73.69 },
+      assignedDroneIds: ['drone-1'],
+    });
+    const incId = inc.body.incident.id as string;
+    const ownerTok = inc.body.participantToken as string;
+
+    const viewer = await connect({ incidentToken: ownerTok });
+    viewer.emit(CLIENT_EVENTS.SUBSCRIBE_DEVICE, { orgId: 'flytbase', deviceId: 'drone-1' });
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Seed initial drone state
+    sim.emit('publish', {
+      topic: topic('flytbase', 'drone-1', 'flight_status'),
+      payload: { flight_status: 'standby', timestamp: Date.now() },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Apply socket-drop: 100%
+    app.faults.apply({ kind: 'socket-drop', value: 1 });
+    sim.emit('publish', {
+      topic: topic('flytbase', 'drone-1', 'flight_status'),
+      payload: { flight_status: 'in_flight', timestamp: Date.now() },
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    app.faults.clear();
+
+    const stateAfterDrop = await request(app.app).get(`/api/incidents/${incId}`).set('authorization', `Bearer ${ownerTok}`);
+    expect(stateAfterDrop.body.recentEvents.some((e: { type: string }) => e.type === 'drone.state_changed')).toBe(true);
+
+    // Apply socket-delay and verify serverTimestamp captured BEFORE the delay
+    app.faults.apply({ kind: 'socket-delay', value: 150 });
+    const beforeSend = Date.now();
+    const delayedEnv = new Promise<{ serverTimestamp?: number }>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('delayed packet timeout')), 1500);
+      viewer.once(CLIENT_EVENTS.DEVICE_TELEMETRY, (env: { serverTimestamp?: number }) => {
+        clearTimeout(t);
+        resolve(env);
+      });
+    });
+    sim.emit('publish', {
+      topic: topic('flytbase', 'drone-1', 'flight_status'),
+      payload: { flight_status: 'landing', timestamp: beforeSend },
+    });
+    const env = await delayedEnv;
+    const afterReceive = Date.now();
+    expect(afterReceive - beforeSend).toBeGreaterThanOrEqual(130);
+    expect(typeof env.serverTimestamp).toBe('number');
+    expect(env.serverTimestamp!).toBeLessThan(afterReceive - 100);
+    app.faults.clear();
+
+    viewer.close();
+    sim.close();
   });
 });

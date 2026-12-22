@@ -66,7 +66,7 @@ export class VideoController {
   }
 
   private async addPath(deviceId: string): Promise<void> {
-    const name = this.pathName(deviceId);
+    const name = encodeURIComponent(this.pathName(deviceId));
     const res = await fetch(`${this.opts.apiUrl}/v3/config/paths/add/${name}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -76,7 +76,7 @@ export class VideoController {
   }
 
   private async deletePath(deviceId: string): Promise<void> {
-    const name = this.pathName(deviceId);
+    const name = encodeURIComponent(this.pathName(deviceId));
     const res = await fetch(`${this.opts.apiUrl}/v3/config/paths/delete/${name}`, { method: 'DELETE' });
     if (!res.ok && res.status !== 404) throw new Error(`video api responded ${res.status}`);
   }
@@ -94,8 +94,8 @@ export class VideoController {
   /** Remove the path without telling the cockpit the stream is off (freeze / flicker). */
   async pause(deviceId: string): Promise<void> {
     if (!this.enabled.has(deviceId) || this.paused.has(deviceId)) return;
-    this.paused.add(deviceId);
     await this.deletePath(deviceId);
+    this.paused.add(deviceId);
   }
 
   async resume(deviceId: string): Promise<void> {
@@ -114,6 +114,7 @@ export class VideoController {
     await this.deletePath(deviceId);
     this.enabled.delete(deviceId);
     this.paused.delete(deviceId);
+    this.modes.delete(deviceId);
     this.announce(deviceId);
   }
 

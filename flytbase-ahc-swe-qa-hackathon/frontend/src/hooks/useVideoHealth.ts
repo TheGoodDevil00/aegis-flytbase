@@ -14,7 +14,7 @@ export interface VideoHealth {
 type VideoWithRVFC = HTMLVideoElement & {
   requestVideoFrameCallback?: (cb: (now: number, metadata: { presentedFrames?: number; mediaTime?: number }) => void) => number;
   cancelVideoFrameCallback?: (handle: number) => void;
-  getVideoPlaybackQuality?: () => { totalVideoFrames?: number };
+  getVideoPlaybackQuality?: () => { totalVideoFrames?: number; droppedVideoFrames?: number };
 };
 
 export function useVideoHealth(
@@ -71,10 +71,48 @@ export function useVideoHealth(
     let rvfcId: number | null = null;
     let cancelled = false;
 
-    // Only drive frame recording from rVFC when getVideoPlaybackQuality is unavailable;
-    // under heavy software WebGL (SwiftShader), rVFC callbacks are throttled far below
-    // actual decoded WebRTC frame delivery even though totalVideoFrames tracks exact frames
-    // and halts immediately on video-freeze.
+    // Reusable 16x9 offscreen canvas for duplicate-frame pixel watchdog
+    let pixelCanvas: HTMLCanvasElement | null = null;
+    let pixelCtx: CanvasRenderingContext2D | null = null;
+    let lastLumaChecksum: string | null = null;
+    let identicalLumaCount = 0;
+    let lastPixelCheckAt = 0;
+    let pixelFrozen = false;
+
+    const samplePixelFreeze = (v: HTMLVideoElement, now: number): boolean => {
+      if (now - lastPixelCheckAt < 1500) return pixelFrozen;
+      lastPixelCheckAt = now;
+      if (v.videoWidth === 0 || v.videoHeight === 0) return false;
+      try {
+        if (!pixelCanvas) {
+          pixelCanvas = document.createElement('canvas');
+          pixelCanvas.width = 16;
+          pixelCanvas.height = 9;
+          pixelCtx = pixelCanvas.getContext('2d', { willReadFrequently: true });
+        }
+        if (!pixelCtx) return false;
+        pixelCtx.drawImage(v, 0, 0, 16, 9);
+        const data = pixelCtx.getImageData(0, 0, 16, 9).data;
+        let checksum = '';
+        for (let i = 0; i < data.length; i += 4) {
+          const luma = Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
+          checksum += `${luma.toString(36)},`;
+        }
+        if (lastLumaChecksum !== null && checksum === lastLumaChecksum) {
+          identicalLumaCount += 1;
+          if (identicalLumaCount >= 2) pixelFrozen = true;
+        } else {
+          lastLumaChecksum = checksum;
+          identicalLumaCount = 0;
+          pixelFrozen = false;
+        }
+      } catch {
+        // Canvas unavailable (e.g., jsdom or tainted frame): do not falsely flag frozen.
+        pixelFrozen = false;
+      }
+      return pixelFrozen;
+    };
+
     if (!hasQualityApi && hasRVFC && el) {
       const onFrame = (_now: number, meta: { presentedFrames?: number; mediaTime?: number }) => {
         if (cancelled) return;
@@ -82,10 +120,10 @@ export function useVideoHealth(
         const pf = meta?.presentedFrames ?? -1;
         const prevPf = lastTotalFramesRef.current;
         if (mt !== lastMediaTimeRef.current || pf !== prevPf) {
-          const delta = pf > 0 && prevPf > 0 && pf > prevPf ? pf - prevPf : 1;
+          const delta = pf >= 0 && prevPf >= 0 && pf > prevPf ? pf - prevPf : 1;
           lastMediaTimeRef.current = mt;
           lastTotalFramesRef.current = pf;
-          recordFrames(delta);
+          if (!pixelFrozen) recordFrames(delta);
         }
         rvfcId = el.requestVideoFrameCallback!(onFrame);
       };
@@ -96,23 +134,23 @@ export function useVideoHealth(
       const now = Date.now();
       const v = videoRef.current as VideoWithRVFC | null;
       if (v) {
-        const qualityFrames = typeof v.getVideoPlaybackQuality === 'function'
-          ? (v.getVideoPlaybackQuality()?.totalVideoFrames ?? -1)
-          : -1;
-        if (qualityFrames >= 0) {
+        const isFrozenPixels = samplePixelFreeze(v, now);
+        const q = typeof v.getVideoPlaybackQuality === 'function' ? v.getVideoPlaybackQuality() : undefined;
+        const effectiveFrames = q ? Math.max(0, q.totalVideoFrames ?? 0) : -1;
+        if (effectiveFrames >= 0) {
           const prev = lastTotalFramesRef.current;
-          if (prev < 0) {
-            // Seed baseline without counting historical frames from a prior element/stream.
-            lastTotalFramesRef.current = qualityFrames;
-          } else if (qualityFrames > prev) {
-            lastTotalFramesRef.current = qualityFrames;
-            recordFrames(qualityFrames - prev);
+          if (prev < 0 || effectiveFrames < prev) {
+            // Seed baseline or reset on stream switch when frame counters drop back toward zero.
+            lastTotalFramesRef.current = effectiveFrames;
+          } else if (effectiveFrames > prev) {
+            lastTotalFramesRef.current = effectiveFrames;
+            if (!isFrozenPixels) recordFrames(effectiveFrames - prev);
           }
         } else if (!hasRVFC) {
           const ct = v.currentTime;
           if (ct > 0 && ct !== lastMediaTimeRef.current) {
             lastMediaTimeRef.current = ct;
-            recordFrames(1);
+            if (!isFrozenPixels) recordFrames(1);
           }
         }
       }
@@ -136,9 +174,14 @@ export function useVideoHealth(
         return;
       }
 
+      // Decouple WebRTC media liveness from unrelated Socket.IO signaling restarts.
+      const mediaOnline =
+        (typeof navigator === 'undefined' || navigator.onLine !== false) && curWhep !== 'reconnecting';
+      const effectiveConnected = mediaOnline || (viewerConnectedRef.current && curWhep === 'playing');
+
       const freshness = evaluateFreshness({
         now,
-        viewerConnected: viewerConnectedRef.current,
+        viewerConnected: effectiveConnected,
         available: enabled,
         lastReceivedAt: lastPainted,
         kind: 'video',

@@ -7,10 +7,21 @@ function send(res: ServerResponse, status: number, body: unknown): void {
   res.end(JSON.stringify(body));
 }
 
+const MAX_BODY_BYTES = 256 * 1024;
+
 function readJson(req: IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
     let raw = '';
-    req.on('data', (c) => (raw += c));
+    let bytes = 0;
+    req.on('data', (c: Buffer | string) => {
+      bytes += typeof c === 'string' ? Buffer.byteLength(c) : c.length;
+      if (bytes > MAX_BODY_BYTES) {
+        reject(new Error('payload too large'));
+        req.destroy();
+        return;
+      }
+      raw += c;
+    });
     req.on('end', () => {
       if (!raw) return resolve({});
       try {
@@ -61,11 +72,12 @@ export function createControlServer(world: World): Server {
             typeof body.deviceId !== 'string' ||
             typeof body.attribute !== 'string' ||
             !body.attribute.trim() ||
+            body.attribute.includes('/') ||
             !body.fields ||
             typeof body.fields !== 'object' ||
             Array.isArray(body.fields)
           ) {
-            return send(res, 400, { error: 'deviceId, attribute, and plain object fields are required' });
+            return send(res, 400, { error: 'deviceId, valid attribute, and plain object fields are required' });
           }
           const result = world.setCustomTelemetry({
             deviceId: body.deviceId,
@@ -77,7 +89,8 @@ export function createControlServer(world: World): Server {
         case 'DELETE /custom-telemetry': {
           const deviceId = url.searchParams.get('deviceId') ?? undefined;
           const attribute = url.searchParams.get('attribute') ?? undefined;
-          return send(res, 200, world.clearCustomTelemetry(deviceId || undefined, attribute || undefined));
+          const result = world.clearCustomTelemetry(deviceId || undefined, attribute || undefined);
+          return send(res, result.ok ? 200 : 404, result);
         }
         default: {
           const m = /^DELETE \/drones\/([^/]+)$/.exec(route);

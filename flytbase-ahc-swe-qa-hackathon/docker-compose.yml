@@ -72,7 +72,8 @@ services:
       dockerfile: frontend/Dockerfile
       target: prod
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     ports:
       - "4010:80"
     environment:

@@ -103,6 +103,7 @@ export class Drone {
       return { ok: true };
     }
     if (cmd.type === 'land') {
+      if (this.status === 'landing' && this.landInPlace) return { ok: false, error: 'emergency_landing' };
       if (this.status !== 'taking_off' && this.status !== 'in_flight') return { ok: false, error: 'not_in_air' };
       this.status = 'landing';
       this.landInPlace = false;
@@ -266,7 +267,7 @@ export class Drone {
     if (dist <= ARRIVE_DISTANCE || step >= dist) {
       this.latitude = this.home.latitude;
       this.longitude = this.home.longitude;
-      this.hSpeed = Math.min(speed, dist / dtSec);
+      this.hSpeed = dtSec > 0 ? Math.min(speed, dist / dtSec) : 0;
       return;
     }
     this.yaw = Math.round(bearingDeg(here, this.home) * 10) / 10;

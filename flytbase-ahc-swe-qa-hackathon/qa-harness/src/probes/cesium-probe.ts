@@ -39,6 +39,65 @@ export async function listMapEntities(page: Page): Promise<SymbolicEntity[]> {
     .catch(() => []);
 }
 
+export async function assertCesiumCanvasRendered(page: Page, ctx: ProbeContext, label = 'cesium-canvas'): Promise<boolean> {
+  const mapLocator = page.locator('[data-testid="map-canvas"]');
+  const box = await mapLocator.boundingBox().catch(() => null);
+  if (!box || box.width < 200 || box.height < 200) {
+    const shot = await safeScreenshot(page, ctx.reportDir, `${label}-bbox-invalid`);
+    ctx.recordCheck(false, {
+      invariantId: 'INV-L2-CESIUM-CANVAS',
+      level: 2,
+      category: 'Map and geospatial',
+      requirementIds: ['FR-2.1'],
+      summary: 'Cesium map container collapsed or failed to render expected bounding box',
+      expected: 'width >= 200 && height >= 200',
+      observed: box ? `${Math.round(box.width)}x${Math.round(box.height)}` : 'null',
+      reproSteps: ['Open incident room', 'Measure [data-testid="map-canvas"] boundingBox'],
+      screenshotPath: shot,
+    });
+    return false;
+  }
+
+  let pngBytes = 0;
+  try {
+    const buf = await mapLocator.screenshot({ timeout: 10_000 });
+    pngBytes = buf.byteLength;
+  } catch (err) {
+    const shot = await safeScreenshot(page, ctx.reportDir, `${label}-capture-err`);
+    ctx.recordCheck(false, {
+      invariantId: 'INV-L2-CESIUM-CANVAS',
+      level: 2,
+      category: 'Map and geospatial',
+      requirementIds: ['FR-2.1'],
+      summary: `Failed to capture Cesium WebGL canvas screenshot: ${(err as Error).message}`,
+      expected: 'Non-empty PNG buffer > 8192 bytes',
+      observed: 'screenshot error',
+      reproSteps: ['Open incident room', 'Capture [data-testid="map-canvas"] screenshot'],
+      screenshotPath: shot,
+    });
+    return false;
+  }
+
+  if (pngBytes <= 8_192) {
+    const shot = await safeScreenshot(page, ctx.reportDir, `${label}-blank`);
+    ctx.recordCheck(false, {
+      invariantId: 'INV-L2-CESIUM-CANVAS',
+      level: 2,
+      category: 'Map and geospatial',
+      requirementIds: ['FR-2.1'],
+      summary: 'Cesium map canvas appears blank or single-color (PNG entropy too low)',
+      expected: 'PNG byte size > 8192 bytes',
+      observed: `${pngBytes} bytes`,
+      reproSteps: ['Open incident room', 'Capture [data-testid="map-canvas"] screenshot and check PNG size'],
+      screenshotPath: shot,
+    });
+    return false;
+  }
+
+  ctx.recordCheck(true);
+  return true;
+}
+
 export async function assertEntityGeospatialTruth(
   page: Page,
   ctx: ProbeContext,
@@ -81,10 +140,9 @@ export async function assertEntityGeospatialTruth(
   const distM = carto ? haversineM(carto.latitude, carto.longitude, expectedLat, expectedLon) : Infinity;
   const cXY = result.target.canvasXY;
   const eXY = result.expectedCanvas;
-  const pxDelta =
-    cXY && eXY ? Math.hypot(cXY.x - eXY.x, cXY.y - eXY.y) : 0;
+  const pxDelta = cXY && eXY ? Math.hypot(cXY.x - eXY.x, cXY.y - eXY.y) : Infinity;
 
-  const passed = distM <= maxErrorMeters && (!cXY || !eXY || pxDelta <= 4);
+  const passed = cXY !== null && eXY !== null && distM <= maxErrorMeters && pxDelta <= 4;
   if (!passed) {
     const shot = await safeScreenshot(page, ctx.reportDir, `cesium-offset-${entityId}`);
     ctx.recordCheck(false, {
@@ -92,16 +150,16 @@ export async function assertEntityGeospatialTruth(
       level: 2,
       category: 'Map and geospatial',
       requirementIds: ['FR-2.4', 'FR-4.3'],
-      summary: `Entity ${entityId} rendered ${Math.round(distM)}m away from expected geospatial truth`,
-      expected: `Within ${maxErrorMeters}m and <=4px of (${expectedLat.toFixed(5)}, ${expectedLon.toFixed(5)})`,
-      observed: `Rendered at (${carto?.latitude.toFixed(5)}, ${carto?.longitude.toFixed(5)}), error ${Math.round(distM)}m / ${Math.round(pxDelta)}px`,
+      summary: `Entity ${entityId} rendered off-screen or ${Number.isFinite(distM) ? Math.round(distM) : 'unknown'}m away from expected geospatial truth`,
+      expected: `On-screen (cXY!=null, eXY!=null), within ${maxErrorMeters}m and <=4px of (${expectedLat.toFixed(5)}, ${expectedLon.toFixed(5)})`,
+      observed: `Rendered at (${carto?.latitude.toFixed(5)}, ${carto?.longitude.toFixed(5)}), error ${Number.isFinite(distM) ? Math.round(distM) : 'inf'}m / ${Number.isFinite(pxDelta) ? Math.round(pxDelta) : 'inf'}px, cXY=${JSON.stringify(cXY)}, eXY=${JSON.stringify(eXY)}`,
       reproSteps: [
         'Open incident room with spatial annotation',
         'Read rendered cartographic & screen coordinates via window.__aegisMapProbe',
-        'Compare against expected coordinates with Haversine distance',
+        'Compare against expected coordinates with Haversine distance and pixel delta',
       ],
       screenshotPath: shot,
-      evidence: { entityId, distM: Math.round(distM), pxDelta: Math.round(pxDelta), expectedLat, expectedLon, rendered: carto },
+      evidence: { entityId, distM: Math.round(distM), pxDelta: Number.isFinite(pxDelta) ? Math.round(pxDelta) : null, expectedLat, expectedLon, rendered: carto, cXY, eXY },
     });
     return false;
   }
